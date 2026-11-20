@@ -72,16 +72,19 @@ static int frame_geometry_valid(
     const dart_camera_t* camera, const k_video_frame_info* info, uint64_t* length) {
     const k_video_frame* source = &info->v_frame;
     const int isp = dart_camera_uses_isp(camera);
+    const int rgb = isp && camera->config.output_format == DART_CAMERA_FORMAT_RGB565;
     const int packed = camera->config.raw10_layout == DART_CAMERA_RAW10_PACKED_LSB
                     || camera->config.raw10_layout == DART_CAMERA_RAW10_MIPI;
-    /* ISP: only the luma plane is read; its rows use the 16-pixel DMA pitch
-     * while stride[] reports the width. MCM metadata is tagged YUV444 and its
-     * stride[] is not initialized by the checked SDK. Both use the row pitch
-     * resolved by the sensor ops. */
-    const uint32_t row_bytes =
-        isp ? source->width : (packed ? source->width / 4u * 5u : source->width * 2u);
-    const k_pixel_format format =
-        isp ? PIXEL_FORMAT_YUV_SEMIPLANAR_420 : PIXEL_FORMAT_YVU_SEMIPLANAR_444;
+    /* ISP: the RGB888 plane, or only the YUV420SP luma plane, is read; rows use
+     * the 16-pixel DMA pitch while stride[] reports the width. MCM metadata is
+     * tagged YUV444 and its stride[] is not initialized by the checked SDK.
+     * All use the row pitch resolved by the sensor ops. */
+    const uint32_t row_bytes = rgb ? source->width * 3u
+                             : isp ? source->width
+                                   : (packed ? source->width / 4u * 5u : source->width * 2u);
+    const k_pixel_format format = rgb ? PIXEL_FORMAT_RGB_888
+                                : isp ? PIXEL_FORMAT_YUV_SEMIPLANAR_420
+                                      : PIXEL_FORMAT_YVU_SEMIPLANAR_444;
     const uint32_t stride = camera->raw_stride;
     const uint64_t bytes = (uint64_t)stride * source->height;
     if (source->phys_addr[0] == 0 || source->width == 0 || source->height == 0 || stride < row_bytes
@@ -90,7 +93,7 @@ static int frame_geometry_valid(
         return DART_CAMERA_E_FRAME_GEOMETRY_MISMATCH;
     }
     /* The chroma plane must follow the luma rows that are read. */
-    if (isp && source->phys_addr[1] != 0 && source->phys_addr[1] < source->phys_addr[0] + bytes)
+    if (isp && !rgb && source->phys_addr[1] != 0 && source->phys_addr[1] < source->phys_addr[0] + bytes)
         return DART_CAMERA_E_FRAME_GEOMETRY_MISMATCH;
     *length = bytes;
     return DART_CAMERA_OK;
@@ -175,7 +178,7 @@ int dart_camera_acquire_frame(
         return DART_CAMERA_E_INVALID_ARGUMENT;
     }
     if (camera->state != DART_CAMERA_STATE_STARTED || !camera->exposure_configured
-        || camera->sensor_ops == NULL || camera->sensor_ops->convert_gray == NULL) {
+        || camera->sensor_ops == NULL || camera->sensor_ops->convert == NULL) {
         return DART_CAMERA_E_INVALID_STATE;
     }
     if (timeout_ms > 1000u)
@@ -226,14 +229,14 @@ int dart_camera_acquire_frame(
     if (cache_rc != 0) {
         return abandon_frame(camera, slot, DART_CAMERA_E_CACHE_INVALIDATE_FAILED, frame);
     }
-    const size_t gray_bytes = (size_t)source->width * source->height;
-    uint8_t* gray = camera->gray_frames + slot * gray_bytes;
-    result = camera->sensor_ops->convert_gray(
-        camera, mapped, (size_t)length, gray, gray_bytes);
+    const uint32_t row_bytes = source->width * dart_camera_bytes_per_pixel(camera);
+    const size_t pixel_bytes = (size_t)row_bytes * source->height;
+    uint8_t* pixels = camera->cpu_frames + slot * pixel_bytes;
+    result = camera->sensor_ops->convert(camera, mapped, (size_t)length, pixels, pixel_bytes);
     if (result != DART_CAMERA_OK)
         return abandon_frame(camera, slot, result, frame);
-    /* Consumers retain CPU gray pixels, so RAW DMA buffers can circulate
-     * while the recorder writes. Never publish a lease after release failure. */
+    /* Consumers retain CPU pixels, so DMA buffers can circulate while the
+     * recorder writes. Never publish a lease after release failure. */
     result = dart_camera_release_dump(camera, slot);
     if (result != DART_CAMERA_OK)
         return abandon_frame(camera, slot, result, frame);
@@ -245,10 +248,11 @@ int dart_camera_acquire_frame(
     /* owner and token were stamped into the frame when the slot was reserved. */
     frame->abi_version = DART_CAMERA_ABI_VERSION;
     frame->struct_size = sizeof(*frame);
-    frame->data = gray;
+    frame->data = pixels;
     frame->width = source->width;
     frame->height = source->height;
-    frame->stride = source->width;
+    frame->stride = row_bytes;
+    frame->format = camera->config.output_format;
     frame->flags = DART_CAMERA_FRAME_SOURCE_PTS_UNVALIDATED;
     frame->source_pts = source->pts;
     frame->received_us = received_us;

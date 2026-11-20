@@ -4,7 +4,10 @@
 # Empty CSV arguments skip that metadata; empty files allow image-only viewing.
 set -euo pipefail
 
-PLAYER_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Resolve symlinks: a `player` shortcut on PATH may point here, and the repository
+# root must come from this script, not from the directory holding the link.
+PLAYER_SCRIPT_PATH="$(readlink -f -- "${BASH_SOURCE[0]}")"
+PLAYER_SCRIPT_DIR="$(cd "$(dirname "${PLAYER_SCRIPT_PATH}")" && pwd)"
 PLAYER_REPO_ROOT="$(cd "${PLAYER_SCRIPT_DIR}/.." && pwd)"
 PLAYER_BUILD_DIR="${DART_PLAYER_BUILD_DIR:-${PLAYER_REPO_ROOT}/build/video_player}"
 

@@ -45,13 +45,22 @@ Rust 接收后调用 FFmpeg 编码 H.264，提供本地网页/HLS，同时保存
 `CHECK_CHIP_ID=True` 才显式检查 `0x30..0x33` 地址上的芯片 ID `0x0132`；
 停止采集会由驱动断开相机电源，启用校验时若启动前 I2C 无响应，会尝试驱动启动后复查。
 `PROBE_ONLY` 不启动驱动，断电时无法探测，不应据此判定模组损坏。
-默认选择手册明确列出的 1080 × 1280 全幅 RAW10 模式、5000 µs 手动曝光和 1 倍模拟增益，
-传感器以原生 1080 × 1280 模式运行。默认 `NATIVE_FULL_FRAME=False`：ISP 把整个视野
-硬件缩放为一路 480 × 640 RGB565，不裁剪（宽高比 0.84 显示为 0.75，画面横向压缩）。
+当前默认选择手册明确列出的 1080 × 1280 全幅 RAW10 模式、300 µs 手动曝光和 5 倍模拟增益。
 `NATIVE_FULL_FRAME=True` 输出完整 1080 × 1280 像素，需要 PITCH_FIX 固件，旧固件会直接报错提示。
+设为 `False` 时，ISP 把整个视野缩放到 480 × 640，不裁剪
+（宽高比 0.84 显示为 0.75，画面横向压缩）。曝光和增益按实际光照调整。
 
-IDE 预览经虚拟显示（`Display.VIRT`，`to_ide=True`）：VO 回写由硬件 JPEG 编码，CPU 只复制帧。
-`PREVIEW_FPS`（默认 60）限制复制到显示的频率，两次复制之间继续取帧并计数。
+IDE 预览把 ISP 通道 2 的 YUV420SP 直接绑定到 `Display.LAYER_VIDEO1`，
+再由 30 Hz 虚拟显示（`Display.VIRT`，`to_ide=True`）回写并进行硬件 JPEG 编码。
+通道 0 仍输出 RGB565，供检测、取色和输出统计使用；通道 1 留给录像。
+Python 只在独立的 ARGB8888 透明 OSD 上绘制检测框、取色框和按钮，不改写相机图像。
+`PREVIEW_FPS`（默认 60）限制 OSD 更新频率；视频层独立运行，标注对应最近处理的 RGB 帧。
+1080 宽图像的 ISP 行跨度为 1088：视频层、显示画布和 OSD 都按 1088 配置，
+右侧 8 像素填黑，鼠标坐标按该画布映射后限制在实际图像内。
+只设置 1080 宽的视频层会把填充字节当作下一行像素，造成斜向错行。
+停止时先解除显示绑定并关闭视频层，释放 VO 持有的最后一帧，再停止相机。
+2026-11-16 在 128M 板上用这一显示类连续启停两轮，每轮预览 3 秒、收到 85 张 RGB 帧，
+运行中的显示回写截图已核对无斜向错行；这不是满传感器帧率或白平衡质量验收。
 `DRAW_ROI=True` 时，蓝框标“绿灯扫描区”，表示本帧提取绿灯 blob 的扫描范围，不是灯体轮廓。
 绿色椭圆和 `L green 灯体` 才表示检测到的绿灯；取色选区单独标“取色选区”，采样完成后为白框。
 紫框标“装甲搜索”，并显示裁剪后实际窗口的像素宽、高。
@@ -123,68 +132,87 @@ ISP 在 120 fps 下的内存带宽有关，尚未证实。因此默认使用已�
 RGB565 是 ISP 输出格式，不是传感器 MIPI 原始格式。将 `TEST_SECONDS` 设为正整数可运行指定秒数，
 结束后输出接收帧数和平均接收帧率并释放资源。
 
-需要录像时，修改脚本顶部配置后直接运行：
+需要存图时，修改脚本顶部配置后直接运行：
 
 ```python
 RECORDING_ENABLED = True
-RECORDING_DIR = "/sdcard/sc132gs_recordings"
-RECORDING_FPS = 30
-RECORDING_BITRATE_KBPS = 4000
+RECORDING_DIR = "/data/app/records/sc132gs_recordings"
+RECORDING_FPS = 10
+RECORDING_BITRATE_KBPS = 8000
 RECORDING_QUEUE_FRAMES = 6
 RECORDING_FRAME_BYTES = 256 * 1024
 RECORDING_STOP_TIMEOUT_MS = 1000
 ```
 
-录像默认关闭。开启后，脚本在传感器通道 1 配置 YUV420SP，绑定硬件 H.264 编码器，
-将视频写入分片 MP4；通道 0 的 RGB565 仍用于识别、取色和预览。录像保存未经标注的 ISP 彩色画面，
-不含识别框、取色框和音频。全幅模式录制 480 × 640 的完整视野，VGA 模式录制 640 × 480；
-`NATIVE_FULL_FRAME=True` 时录像仍使用 480 × 640，原生预览的板端限制见上文。
-`RECORDING_FPS` 为编码器目标帧率，范围 1～60，独立于 `PREVIEW_FPS`；
-`PREVIEW_ENABLED=False` 时仍可录像。MP4 使用编码帧的真实时间戳，实际录制帧率需在板端测量。
+存图默认关闭。开启后，脚本在传感器通道 1 配置 YUV420SP，绑定硬件 H.264 编码器，把**每一帧存成
+一张独立的 H.264 图片**，不再封装 MP4：通道 0 的 RGB565 仍用于识别、取色和预览。存的是未经标注的
+ISP 彩色画面，不含识别框、取色框和音频。全幅模式录制 480 × 640 的完整视野，VGA 模式录制 640 × 480；
+`NATIVE_FULL_FRAME=True` 时仍使用 480 × 640，原生预览的板端限制见上文。
+
+打开的那个文件是自包含的关键帧访问单元（`SPS + PPS + IDR`，Annex-B），因此单张图片可以脱离前后帧
+单独解码：`ffmpeg -i frame_000123.h264 out.png`，VLC 也能直接打开。编码器用 `gopLen=1` 请求全 I 帧；
+若固件不认这个参数、送来了 P 帧，脚本会丢弃它并 `RequestIDR()`（计入 `dropped`），所以落盘的永远是
+关键帧，不会写出依赖未保存帧的坏图。`RECORDING_FPS` 是每秒存图张数（范围 1～60，独立于
+`PREVIEW_FPS`）；`RECORDING_BITRATE_KBPS` 是 CBR 目标，全 I 帧下每帧预算等于码率除以帧率，
+默认 8000 kbps / 10 fps 约 80 KB 每张。`PREVIEW_ENABLED=False` 时仍可存图。
 
 编码缓冲在主线程取出后，仅复制到预分配的有界队列，随后立即归还编码器。
 默认队列为 6 × 256 KiB = 1.5 MiB，正在写盘的帧也占用一个槽位，另有固定 64 KiB 参数集缓存。
 队列允许 1～8 帧，单槽允许 32～512 KiB，两者乘积最多 4 MiB；这些数字是编码数据队列的容量，
 不包含相机、硬件编码池、线程栈或解释器本身的内存。
-排队已满或一帧连同参数集超过槽位容量时，直接丢弃该新帧，不扩容、不等待写盘，也不覆盖在写的帧。
-H.264 丢帧后请求新的 IDR，并丢弃其前的后续 P 帧，直到有空槽接收新的关键帧；
-因此拥塞可能跳过一段 GOP，不能用任意丢 P 帧的方式破坏后续解码依赖。
-控制台每秒报告已写帧数、当前排队数、丢帧数、超大帧数和排队峰值。
+排队已满、单帧连同参数集超过槽位容量、或送来的不是关键帧时，直接丢弃该帧，不扩容、不等待写盘，
+也不覆盖在写的帧；因为每张图都是独立的，丢帧不会破坏后续图片。
+控制台每秒报告已存图片数、当前排队数、丢帧数、超大帧数和排队峰值。
 
-录像目录专用于单个录像脚本实例，上级目录需已存在；工作线程自动创建末级目录，流式扫描已有条目，
-然后选择递增的 `sc132gs_0001.mp4`、`sc132gs_0002.mp4` 等名称，保留已有文件。
-目录内所有普通文件的逻辑大小与本轮新增 MP4 的大小累计上限为 **2,000,000,000 字节（2 GB）**，
-包括 MP4 头、分片和 NAL 长度字段；不只统计 H.264 载荷。目录含子目录等非普通条目时报告错误，
-避免漏算其占用。开始时已有文件达到上限则不新建录像；写入前预留整个分片的大小，放不下完整分片时
-停止录像，继续采集、识别和预览。不会自动删除旧文件，也不再轮转创建新文件绕过容量限制；
-已有内容超过上限时保持原样。此上限不计算文件系统自身的簇和元数据开销，目录不应由其他进程同时写入。
-码率单位为 Kbit/s；默认 4000 对应约 30 MB/分钟，实际大小由画面和编码器决定。
-`TEST_SECONDS` 同时控制整轮采集时长，设为 0 可持续采集；录像仍受目录上限约束。
+`RECORDING_DIR` 专用于单个录像脚本实例，上级目录需已存在；工作线程自动创建末级目录，
+再依次占用递增的 `sc132gs_0001/`、`sc132gs_0002/` 轮次目录，内部写 `frame_000000.h264`、
+`frame_000001.h264` 等文件，已有内容一律不覆盖。每张图先写 `frame_%06d.h264.part`，
+落盘后 `rename` 成正式文件名，所以慢卡或断电不会留下半张文件占坑。一轮结束时写线程在目录里
+留下 `summary.json`（`finished`、`stills`、`bytes`、`limit_reached`、`error`），
+主机侧据此判断这一轮的文件已经全部写完。
+目录内所有轮次目录的文件大小、加上目录里的其它普通文件，累计上限为 **2,000,000,000 字节（2 GB）**；
+开始时已达到上限则不新建轮次，每张图写入前按自身字节数预留，放不下就停止存图并继续采集、识别和预览。
+不会自动删除旧文件，也不会轮转创建新目录绕过上限；已有内容超过上限时保持原样。
+遇到不符合 `sc132gs_NNNN` 的子目录时直接报错，避免漏算其占用。此上限不计算文件系统自身的簇和
+元数据开销，目录不应由其他进程同时写入。`TEST_SECONDS` 同时控制整轮采集时长，设为 0 可持续采集；
+存图仍受目录上限约束。
 
-扫描目录、打开文件、写入、最终 `flush()` 和关闭全部由独立 `_thread` 工作线程执行；
+扫描目录、打开文件、写入、`flush()`、`rename` 和关闭全部由独立 `_thread` 工作线程执行；
 主线程不调用录像文件的 `flush()`、`fsync()` 或全局 `os.sync()`，也不跨磁盘操作持有队列锁。
-这里直接构造每帧一个分片的 MP4，避免传统 MP4 随录像时长增长的样本表，也不调用当前会持有 GIL 的
-`kd_mp4_write_frame()` 包装接口。配套 CanMV 的 POSIX 文件 `write/flush/close` 在系统调用期间释放 GIL，
+不调用当前会持有 GIL 的 `kd_mp4_write_frame()` 包装接口，也不需要 MP4 样本表。
+配套 CanMV 的 POSIX 文件 `write/flush/close` 在系统调用期间释放 GIL，
 写盘或最后同步变慢时，其他 Python 线程仍能运行。
 正常结束、IDE 中断或异常时，脚本归还编码缓冲、解绑并关闭编码器，通知工作线程完成剩余写入。
 主线程最多等待 `RECORDING_STOP_TIMEOUT_MS`（默认 1000 ms）；超时会报告工作线程尚未完成，
 继续清理预览等资源，由工作线程保留尚在使用的缓冲，不强制释放或无限等待。
-写盘、同步或关闭失败及收尾超时均不会报告整轮采集成功。断电仍可能丢失尚未落盘的数据。
-录像不能与 `PROBE_ONLY=True` 或 `RAW_CHECK_ENABLED=True` 同时启用。
-固件需提供 `_thread`、`os.ilistdir()`、POSIX 文件接口和 `media.vencoder` 的帧率配置、非阻塞取流及
-`RequestIDR()` 接口；缺少接口或 SD 卡不可写时报告错误。
-录像会增加内存带宽及 SD 写入开销，默认关闭时的既有帧率数据不能作为开启录像后的性能依据。
-新增录像路径已做队列拥塞、慢写盘、同步超时、容量边界和原有功能的主机测试，
-并用真实 H.264 生成 MP4，经 FFprobe 核对时间戳和 FFmpeg 解码；脚本通过 MicroPython 字节码编译。
-尚未完成板端录像回放、慢 SD 卡下的线程调度及性能验证。
+写盘、同步、改名或关闭失败及收尾超时均不会报告整轮采集成功。断电仍可能丢失尚未落盘的数据。
+存图不能与 `PROBE_ONLY=True` 或 `RAW_CHECK_ENABLED=True` 同时启用。
+固件需提供 `_thread`、`os.ilistdir()`、POSIX 文件接口和 `media.vencoder` 的帧率/`gopLen` 配置、
+非阻塞取流及 `RequestIDR()` 接口；缺少接口或数据分区不可写时报告错误。
+存图会增加内存带宽和数据分区写入开销，默认关闭时的既有帧率数据不能作为开启存图后的性能依据。
+
+这批图片可以直接用 USB/MTP 取回：`RECORDING_DIR` 位于 `/data`（MTP 的 `store_ffff0002`），
+`python3 tools/usb_records_pull.py --board-root 'gphoto2://<设备>/store_ffff0002/app/records/sc132gs_recordings'
+--watch --include-active` 可以边拍边拉；拉取工具把 `sc132gs_NNNN/` 与 `run_NNNN/` 都当轮次目录，
+并分别用 `summary.json`、`frames.jsonl` 的 `run_end` 判断已完成。
+主机回归覆盖队列拥塞、慢写盘、同步超时、容量边界、轮次目录扫描、`.part` 改名的原子性、
+非关键帧丢弃和原有功能：`python3 tests/test_sc132gs_recording.py`，其中真实 H.264 用例
+用 FFprobe/FFmpeg 逐张验证图片可以独立解码；脚本通过 MicroPython 字节码编译。
+尚未完成板端逐帧存图回放、慢 SD 卡下的线程调度及性能验证。
 
 脚本在 `sensor.reset()` 之后、`sensor.run()` 之前调用 `sensor.auto_exposure(False)`，
 关闭 ISP 自动曝光和自动传感器增益，并按 `AUTO_WHITE_BALANCE` 设置
-`sensor._dev_attr.pipe_ctrl.bits.awb_enable`、`wb_enable`。默认 `True` 运行 ISP 自动白平衡。
-2026-11-12 板上对比（5000 µs、10 倍增益、同一场景）：AWB 关闭时整幅偏蓝紫，
-亮部 RGB 均值约 175/186/190、暗部 23/36/77；只清 `wb_enable` 与否几乎无差别，
-说明 ISP 仍使用配置文件的固定增益（R 1.12、B 2.51），该增益不适合当前光照。
-AWB 开启后亮部约 188/187/183，颜色正常。`False` 保留旧行为，供需要固定增益时对比。
+`sensor._dev_attr.pipe_ctrl.bits.awb_enable`、`wb_enable`。当前默认 `False`，使用固定白平衡配置；
+`True` 运行 ISP 自动白平衡。脚本在 `run()` 前显式选择 `Sensor.DATABASE_PARSE_XML_JSON`，
+以加载 `/bin/sc132gs-1080x1280.xml` 和同名的 `_auto.json`、`_manual.json`，
+VGA 模式使用 `sc132gs-640x480` 这一组文件。修改场景 JSON 后必须重新启动采集；
+BIN 数据库不包含随后对 JSON 所作的修改。
+2026-11-16 已把该板全幅手动场景的 `CManualWb.gain [R,Gr,Gb,B]` 更新为
+`[1.313244, 1.0, 1.0, 2.268352]`，原文件保存在板端
+`/bin/sc132gs-1080x1280_manual.json.before-wb-20261116`。
+重新标定与写入这组增益用 [`sc132gs_wb_calibrate.py`](sc132gs_wb_calibrate.py) 和
+[`sc132gs_wb_apply.py`](sc132gs_wb_apply.py)，见[白平衡标定与写入](#sc132gs-白平衡标定与写入)。
+白平衡配置同时作用于 ISP 的 RGB 和 YUV 输出；改变预览传输链路本身不会消除 ISP 已有的偏色。
 本机固件的 `set_auto_whitebal()`、`set_auto_gain()` 仍是会抛出 `NotImplementedError` 的占位方法，
 因此直接使用固件已有的 ISP 配置位，无需修改或重新烧录固件。
 `sensor.run()` 启动后才有有效的传感器句柄，此时设置 `ANALOG_GAIN` 和 `EXPOSURE_US`，
@@ -198,7 +226,7 @@ AWB 开启后亮部约 188/187/183，颜色正常。`False` 保留旧行为，�
 `USE_VGA_MODE=False` 为默认全幅 1080 × 1280 输入，输出 480 × 640 或原生 1080 × 1280；`True` 时裁剪为 640 × 480。
 `EXPOSURE_US` 单位为微秒，`ANALOG_GAIN` 为线性倍率；实际曝光上限及增益量化由
 驱动处理。收到错误或 IDE 停止请求后清理相机和虚拟显示，不重启板子，也不无限重试。
-日志中的 `received_fps` 统计每一帧；预览复制、采样和监视占用的时间会降低它，
+日志中的 `received_fps` 统计 Python 收到的 RGB 帧；OSD 更新、采样和监视占用的时间会降低它，
 `PREVIEW_ENABLED=False` 且不采样时才反映相机帧率。
 
 `ISP_3DNR_ENABLED=False`（默认）在 `run()` 前关闭 ISP 时域降噪；全幅 ISP 配置默认开启它，
@@ -344,6 +372,157 @@ I2C 失败时检查固件、供电和排线；I2C 成功但出图失败时检查
 `/dev/sensor_sc132gs_csi0` 在内核启动探测成功后才注册；缺失时，修改 Python 的模式选择不能创建该设备。
 模组图的传感器标注存在拼写差异，需要识别型号时可显式启用芯片 ID 校验。主机模拟测试可运行
 `python3 tests/test_sc132gs_test.py`；它只验证脚本流程和异常清理，不代替板端实测。
+
+### SC132GS 白平衡标定与写入
+
+[`sc132gs_wb_calibrate.py`](sc132gs_wb_calibrate.py) 在 CanMV IDE 中直接运行。它关闭 AE 和 AWB，
+用 `VICAP_DUMP_RAW` 读取 ISP 之前的 RAW10 帧，分两步测量：先完全遮住镜头采黑电平，再对白卡或
+18% 灰卡采目标；每步都在 IDE 预览面板出现提示后点“继续”开始。每步预热 `WARMUP_FRAMES` 帧、
+统计 `SAMPLE_FRAMES` 帧，只取中央 `ROI_FRACTION` 区域并按 2×2 Bayer 单元采样，因此结果不受
+demosaic、CCM、gamma 影响。黑场写入 `/sdcard/sc132gs_wb_black.json`，标定结果写入
+`/sdcard/sc132gs_wb_calibration.json`，控制台给出 `CManualWb.gain [R,Gr,Gb,B]` 和相对
+`CURRENT_PROFILE_GAIN` 的修正比。该常量保存的是固件打包场景的出厂增益（与
+`/bin/sc132gs-1080x1280.bin` 一致），板端场景被手工改过时这个比值会失真，写入时只认绝对的
+`manual_gain`。标定值只在标定照明下中性；换灯、换曝光/增益或换白卡后都要重标。
+
+[`sc132gs_wb_apply.py`](sc132gs_wb_apply.py) 同样在 CanMV IDE 中运行，只做文件写入：不开相机、
+不需要 ISP 句柄，因此可以在别的程序占用相机时执行。它读取标定结果，把 `manual_gain` 写进
+`SCENE_PATHS` 所列场景 JSON 的 `CManualWb` 块并把 `enable` 置 True，在同目录留一份
+`.before-wb-calibrated` 备份（已有备份不覆盖），打印相对旧增益的变化倍数，写完回读校验；
+校验失败时按提示用备份恢复。默认目标是全幅手动场景
+`/bin/sc132gs-1080x1280_manual.json`，即 `dart_app` 使用的 1080 × 1280 模式；
+`640x480` 裁剪模式要另外把它自己的场景加进 `SCENE_PATHS`。场景在 VICAP 初始化时解析，
+所以重跑脚本或重启 `dart_app` 后才生效，AWB 必须保持关闭。固件的数据库解析模式默认是
+XML/JSON，改 JSON 即可；只有显式选择 BIN 解析模式的固件才读 `sc132gs-1080x1280.bin`，
+那时须用 SDK 的 `src/rtsmart/mpp/tools/gen_isp_config_bin` 从 XML/JSON 重新生成，不要手改二进制。
+`CHECK_ONLY=True` 只打印将要写入的值，不改文件。
+这两个脚本的流程与拒绝条件由主机回归覆盖：
+`python3 tests/test_sc132gs_wb_calibrate.py`、`python3 tests/test_sc132gs_wb_apply.py`，已接入 CTest；
+它们不验证板端偏色是否消除。
+
+### SC132GS 定时存 JPEG 帧与 H.264 录像
+
+[`sc132gs_frame_dump.py`](sc132gs_frame_dump.py) 是 `sc132gs_test.py` 的采集子集：保留同一套
+传感器、ISP 位、场景选择和 IDE 预览，去掉检测与取色，只做两件存储工作——按固定帧率存 JPEG，
+以及用 VENC 硬件编码器录 H.264，两者写到板端数据分区同一个 records 目录，
+与 `dart_app` 的录像、`detection.csv` 同处：
+
+```
+/data/app/records/sc132gs_frames/run_0001/frame_000000.jpg
+/data/app/records/sc132gs_frames/run_0001/video.mp4
+/data/app/records/sc132gs_frames/run_0001/frames.jsonl
+```
+
+每次运行占用下一个空闲的 `run_NNNN` 目录（用 `mkdir` 探测，不覆盖已有内容），中断后不会把新帧
+混进上一轮。`frames.jsonl` 记录 `run_start`（目标帧率、槽长、JPEG 质量、图像尺寸、上限）、
+每张图的 `frame` 事件（字节数、编码耗时、写盘耗时、槽号）以及带实际帧率、视频统计和停止原因的
+`run_end`（`video_frames` / `video_bytes` / `video_dropped` / `video_peak_pending` /
+`video_limit_reached` / `video_path`）。
+
+JPEG 侧按槽调度：每 `1000 // IMAGE_RECORD_FPS` ms 最多存一帧，编码或写盘超过一个槽就记为
+`missed_slots`，所以 `achieved_fps` 是真实写盘速度，不是定时器标称值；
+`IMAGE_RECORD_MAX_BYTES`（默认 1 GB）或 `IMAGE_RECORD_MAX_FRAMES` 用完后停止存图但保留预览。
+JPEG 由 `media.mjpeg.MJPEGEncoder`（K230 VENC 硬件 JPEG）编码，不是预览链路的硬件回写，
+也不是 `image.compressed()` 的软件编码；固件缺少该模块时脚本直接报错。
+默认 `NATIVE_FULL_FRAME=True` 时存原生 1080 × 1280，`False` 存 ISP 缩放的 480 × 640，
+`USE_VGA_MODE=True` 存 640 × 480 裁剪模式。存储前先编码、后画 OSD，预览状态行不会写进 JPEG。
+
+H.264 侧与 `sc132gs_test.py` 的录像同一套已验证结构：`VideoQueue` 用
+`VIDEO_RECORD_QUEUE_FRAMES × VIDEO_RECORD_FRAME_BYTES`（默认 6 × 256 KiB，校验上限 4 MiB）
+固定内存，主循环只做有界拷贝，唯一写盘线程调用 `FragmentedMp4` 写每帧一个分片的 MP4；
+编码器输出缓冲 `SetOutBufs(4, w, h)` 启动时一次性分配，队列满或帧超限就丢帧并请求 IDR，
+内存不随录制时长增长。写前按“整分片 + 头”预留 `VIDEO_RECORD_MAX_BYTES`（默认 1 GB）预算，
+超了停录像、采集与 JPEG 存图继续；写盘或编码出错会按 `[FAIL]` 结束整轮并保留已写分片。
+`VIDEO_RECORD_SIZE` 默认 `None`，即 ISP 缩放的 480 × 640（VGA 模式 640 × 480）——
+SDK 的 VENC 按图像宽度推导输入行跨度、忽略帧的 pitch，所以宽度必须是 16 的倍数，
+原生 1080 会被配置校验直接拒绝（需要 1088 或缩放视图）。
+
+这两个存储通道的预算相互独立：默认 1 GB（JPEG）+ 1 GB（H.264），都写在同一分区上，
+脚本不探测实际剩余空间——卡小或已占用多时仍可能提前 ENOSPC。存储前先编码、后画 OSD；
+`SETTLE_FRAMES`（默认 5）丢弃设定曝光/增益后的前几帧，`TEST_SECONDS` 为 0 时持续到 IDE 停止。
+文件都在数据分区上，可用 `.script/clean-rtos records` 之类的清理流程删除。
+
+脚本依赖固件的 `media.mjpeg`、`media.vencoder`、`media.media`、`_thread`、`uctypes`、
+`dart_board.camera_sensor()`、`Display.VIRT` 和 POSIX 文件接口。主机回归覆盖配置校验、
+目录/槽调度/上限/事件日志、MP4 封装与预算、编码器通道绑定和清理顺序：
+`python3 tests/test_sc132gs_frame_dump.py`，已接入 CTest。**尚未在板上实测**，
+所以“10 fps × 1080 × 1280 JPEG 能否持续不丢槽”“H.264 30 fps 录制的丢帧、写盘耗时和 VENC
+在 1080 宽度上的行跨度”都要在板端看 `[RECORD]` 日志与 `run_end` 的
+`achieved_fps` / `missed_slots` / `video_dropped` / `video_peak_pending` 再判断。
+
+### 用 USB/MTP 把帧目录拉到主机
+
+板端固件的 USB 设备端只有「一个 CDC 串口（被 CanMV IDE/REPL 占用）+ MTP」，
+没有 RNDIS/ECM 网卡、没有第二个串口、也没有 ADB，所以板子不能像网线那样自己把文件推到主机。
+数据仍然先落在板端 records 目录，由主机用 USB/MTP 拉取：
+
+```bash
+# 默认从 gio mount -l 找到的 store_ffff0002 下拉到 records/sc132gs_frames
+python3 tools/usb_records_pull.py
+
+# 只拉一轮，拷完删除板上副本（校验过大小的文件才删）
+python3 tools/usb_records_pull.py --once --delete-after
+
+# 持续跟随：运行中的 run 只拷大小已稳定的文件，帧和视频写完后再补
+python3 tools/usb_records_pull.py --watch --interval 2 --include-active
+
+# 指定其它来源：MTP URI、gvfs 路径或读卡器挂载点
+python3 tools/usb_records_pull.py \
+  --board-root 'gphoto2://Kendryte_CanMV_001000000/store_ffff0002/app/records/sc132gs_frames'
+python3 tools/usb_records_pull.py --board-root /media/$USER/DATA/app/records/sc132gs_frames
+```
+
+[`usb_records_pull.py`](usb_records_pull.py) 只做主机侧搬运：`run_NNNN` 目录在
+`frames.jsonl` 出现 `run_end`（脚本已结束该轮并关闭所有文件）后才整轮拷贝；每个文件先写
+`<名字>.part`，大小与板端一致才改名成正式文件名，不一致就删掉半成品并保留板上副本。
+第二次运行只补缺失或大小不同的文件，中断后可以直接重跑。`--include-active` 用于边录边取，
+它只会拷贝 `--stable-seconds`（默认 2 秒）内大小没变的文件，正在增长的 `video.mp4` 和
+`frames.jsonl` 留到下一轮。`--delete-after` 只删除已拷贝并通过大小校验的文件，且仅在整轮
+文件都取完后删除空目录；`--dry-run` 只打印计划。
+
+板端路径与 MTP URI 的对应关系：`/data` 是 `store_ffff0002`，`/sdcard` 是 `store_ffff0001`，
+所以默认帧目录 `/data/app/records/sc132gs_frames` 对应
+`gphoto2://<设备>/store_ffff0002/app/records/sc132gs_frames`；`gio mount -l | grep gphoto2`
+可以确认设备名，未挂载时先 `gio mount gphoto2://<设备>`。读卡器模式直接用本机挂载点，
+工具会把它当成普通目录处理。
+
+主机回归用假的 `gio` 可执行文件模拟 MTP 存储，覆盖：整轮判定、幂等重跑、
+`--include-active` 稳定性判定、`.part` 校验失败保留板上副本、`--delete-after` 只删已校验文件、
+`--dry-run`、URI/挂载点/gvfs 路径三种来源和 gio 缺失报错：
+`python3 tests/test_usb_records_pull.py`，已接入 CTest。**没有在真实 MTP 存储上测过**，
+所以实际拉取速率、MTP 的大小/类型属性格式和大文件续传要在接板后验证。
+
+### 录像 H.264 转 PNG
+
+[`h264_to_png.py`](h264_to_png.py) 把录像里的 H.264 解成 PNG，主机侧用 FFmpeg 解码，
+Python 只负责枚举、命名、并发和统计，不读像素。两种落盘形式都吃：逐张图片目录
+（`frame_000056.h264` 这类自包含 Annex-B 关键帧，一文件一张图）和视频容器
+（`video.mp4`、`.mkv`、`.mov` 或可含多帧的裸 `.h264`，一帧一张图）。逐张图片的命名与
+源文件同名（`frame_000056.h264` → `frame_000056.png`），多帧源按序编号
+（`video.mp4` → `video_000000.png`、`video_000001.png`…）。
+
+输入输出目录、后缀白名单、是否递归、是否跳过已有 PNG、并发数、FFmpeg 路径和 PNG
+压缩级别都在文件顶部的「可维护配置」区，日常只改那里；命令行参数只是临时覆盖。
+相对路径按仓库根目录解析，所以在哪个目录下运行都指向同一份录像：
+
+```bash
+python3 tools/h264_to_png.py                       # 用文件顶部配置
+python3 tools/h264_to_png.py records/round2 -o /tmp/png2
+python3 tools/h264_to_png.py records/round1/frame_000056.h264 -o /tmp/one
+python3 tools/h264_to_png.py records/round3 --dry-run
+```
+
+递归时镜像源目录层级（`records/round3/sc132gs_0002/frame_0.h264` →
+`<输出>/sc132gs_0002/frame_0.png`），所以输出与源文件一一对应、不会互相覆盖；
+平铺模式只扫第一层。每张 PNG 先写进输出目录里的隐藏临时目录再 `rename` 成正式文件名，
+中断不会留下半张图；`SKIP_EXISTING=True`（默认）时有非空目标就跳过，方便中断后重跑，
+`--overwrite` 强制重解。解码不按容器帧率复制或丢帧（`-vsync 0`），输出帧数与源帧数一致。
+退出码：0 全部成功，1 有文件解码失败（其余照常写出），2 输入或 FFmpeg 不可用。
+输入目录只读，不修改、不删除录像原始文件。
+
+主机回归用 FFmpeg 生成合成 H.264 覆盖逐张目录、递归镜像、跳过/覆盖、多帧 MP4、多帧裸码流、
+`--dry-run`、坏码流和缺输入，并逐字节对比 PNG 与 FFmpeg 直接解码的 RGB 裸帧：
+`python3 tests/test_h264_to_png.py`，已接入 CTest。
 
 ### SC132GS 颜色扫描
 

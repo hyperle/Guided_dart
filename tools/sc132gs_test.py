@@ -3,14 +3,16 @@
 Run from the CanMV VS Code extension, with other camera users stopped.
 CHECK_CHIP_ID=False skips Python ID checks, not native driver / ISP ID access.
 PROBE_ONLY checks I2C without starting MIPI. TEST_SECONDS=0 previews until stopped.
-Full mode runs the sensor at native 1080x1280. NATIVE_FULL_FRAME=True delivers every
-1080x1280 pixel (needs the PITCH_FIX firmware); False lets the ISP scale the whole view,
+Full mode runs the sensor at native 1080x1280. NATIVE_FULL_FRAME=True (default) delivers
+every 1080x1280 pixel (needs the PITCH_FIX firmware); False lets the ISP scale the whole view,
 uncropped, to 480x640. USE_VGA_MODE=True selects a 640x480 sensor crop.
-The IDE preview uses the virtual display: VO writeback is JPEG-encoded in hardware.
-PREVIEW_FPS caps how often frames are copied to it; capture continues between them.
+The IDE preview binds ISP YUV channel 2 directly to the virtual display. VO writeback
+is JPEG-encoded in hardware. The display width includes 16-pixel row padding.
+Python draws only transparent overlays; PREVIEW_FPS caps their refresh rate.
+Detection and color sampling use ISP RGB565 channel 0.
 Exposure is in microseconds, analog gain is a linear multiplier.
-AUTO_WHITE_BALANCE=True runs ISP AWB. False clears the AWB and WB flags, but the ISP
-keeps the profile's fixed gains (R 1.12, B 2.51), which turn this lighting blue-violet.
+AUTO_WHITE_BALANCE=True runs ISP AWB. False selects the fixed manual ISP profile.
+The ISP database is explicitly loaded from XML/JSON so scene edits take effect.
 ISP_3DNR_ENABLED=False disables temporal noise reduction, which smears moving targets.
 RAW_CHECK_ENABLED reads sensor RAW10 before every ISP stage and reports the color
 filter phase, MIPI byte-lane errors and brightness flicker; aim at an evenly lit,
@@ -27,11 +29,14 @@ starting points: sample the real targets with the current exposure and white bal
 Click two opposite corners in the IDE preview to restrict detection to that ROI.
 Use the preview buttons or terminal keys: r selects a detection ROI, c samples color,
 f clears the detection ROI. Keys are sent through the IDE terminal, not the image.
-RECORDING_ENABLED saves the clean ISP view as H.264 MP4 through a second YUV channel;
-preview overlays are not recorded. Color features can also be saved as JSON.
+RECORDING_ENABLED saves the clean ISP view as one self-contained H.264 still per
+frame through a second YUV channel; preview overlays are not recorded. Every still
+carries its own SPS/PPS and IDR, so it decodes without its neighbours.
+Color features can also be saved as JSON.
 TEST_SECONDS=0 keeps the preview running until stopped in the IDE.
 """
 
+import json
 import math
 import os
 import time
@@ -41,16 +46,16 @@ PROBE_ONLY = False
 CHECK_CHIP_ID = False
 I2C_ADDRESS = 0x30
 USE_VGA_MODE = False
-NATIVE_FULL_FRAME = False        # Full mode: 480x640 scaled, or 1080x1280 (PITCH_FIX firmware).
+NATIVE_FULL_FRAME = True         # Native 1080x1280 preview; False selects scaled 480x640.
 PREVIEW_ENABLED = True
-PREVIEW_FPS = 60                 # Upper limit for frames copied to the IDE display.
+PREVIEW_FPS = 60                 # Upper limit for transparent overlay updates.
 TEST_SECONDS = 1200
 # Fixed settings: AE controls both automatic exposure and automatic sensor gain.
-EXPOSURE_US = 300
-ANALOG_GAIN = 5.0
+EXPOSURE_US = 1000
+ANALOG_GAIN = 1.0
 FRAME_TIMEOUT_MS = 1000
-AUTO_WHITE_BALANCE = False        # False: fixed profile WB gains, blue-violet under this light.
-ISP_3DNR_ENABLED = False
+AUTO_WHITE_BALANCE = False        # False: fixed gains from the active manual ISP scene.
+ISP_3DNR_ENABLED = True
 RAW_CHECK_ENABLED = False
 RAW_CHECK_FRAMES = 30            # Analysed RAW frames; Python statistics take a while per frame.
 RAW_BLACK_LEVEL = None           # RAW code with the lens fully covered; None until measured.
@@ -62,19 +67,19 @@ COLOR_SAMPLE_FRAMES = 30         # New live frames after selection, not a frozen
 COLOR_PERCENTILES = (0.05, 0.95)
 COLOR_THRESHOLD_MARGIN = (3, 5, 5)  # Extra tolerance for the L, a and b channels.
 COLOR_RESULT_PATH = "/sdcard/sc132gs_color_sample.json"  # Empty string: console only.
-RECORDING_ENABLED = False
-RECORDING_DIR = "/sdcard/sc132gs_recordings"  # A new sc132gs_NNNN.mp4 for each run.
-RECORDING_FPS = 30              # Hardware encoder target, independent of PREVIEW_FPS.
-RECORDING_BITRATE_KBPS = 4000
+RECORDING_ENABLED = True
+RECORDING_DIR = "/data/app/records/sc132gs_recordings"  # One sc132gs_NNNN/ directory per run.
+RECORDING_FPS = 30              # Stored stills per second; also the encoder target rate.
+RECORDING_BITRATE_KBPS = 16000   # CBR target; all-intra stills need a larger per-frame budget.
 RECORDING_QUEUE_FRAMES = 6      # Includes the frame currently being written.
 RECORDING_FRAME_BYTES = 256 * 1024  # Fixed slot capacity; oversized frames are dropped.
 RECORDING_STOP_TIMEOUT_MS = 1000  # Bounded wait; the writer owns any unfinished I/O.
 
 
 # ---------------- Python lamp / armor detection ----------------
-# All coordinates are in output_size(), including the portrait 480x640 mode.
+# All coordinates are in output_size(), which defaults to portrait 1080x1280.
 # Lab thresholds operate directly on RGB565 frames; geometry and tracking consume color blobs.
-DETECTION_ENABLED = True
+DETECTION_ENABLED = False
 DETECTION_ROI = None                    # Optional fixed (x, y, width, height); preview clicks replace it.
 # A profile may contain several CanMV Lab (L0,L1,a0,a1,b0,b1) intervals.
 # These broad initial profiles must be calibrated for the actual lamps and ISP.
@@ -176,8 +181,6 @@ DETECTION_LABEL_COLORS = {"green": (0, 255, 0), "red": (255, 64, 64), "blue": (6
 
 # The ISP writes 1080-wide rows at a 1088-pixel pitch. The PITCH_FIX firmware sizes the
 # buffers for it and packs rows before Python sees them; older firmware rejects 1080.
-# On the board, 1080-wide output plus the display preview stalled the ISP after one
-# frame (2026-11-13, pre-PITCH_FIX firmware), so the verified 480x640 path is the default.
 NATIVE_FULL_SIZE = (1080, 1280)
 # Whole view scaled by the ISP without cropping (aspect 0.84 shown as 0.75).
 SCALED_FULL_SIZE = (480, 640)
@@ -189,7 +192,7 @@ def sensor_size():
 
 
 def output_size():
-    """RGB565 frames delivered to Python, previewed and sampled."""
+    """Visible ISP image size, shared by detection, color sampling and video."""
     if USE_VGA_MODE:
         return (640, 480)
     return NATIVE_FULL_SIZE if NATIVE_FULL_FRAME else SCALED_FULL_SIZE
@@ -203,28 +206,78 @@ def check_native_width_support():
                            "pitch); flash it or set NATIVE_FULL_FRAME=False for 480x640")
 
 
+def preview_size():
+    """VO and its OSD must use the ISP's 16-pixel row pitch, including padding."""
+    width, height = output_size()
+    return ((width + 15) & ~15, height)
+
+
 def white_balance_mode():
-    return "ISP AWB" if AUTO_WHITE_BALANCE else "disabled (ISP AWB and WB)"
+    return "ISP AWB" if AUTO_WHITE_BALANCE else "fixed manual ISP profile"
 
 
 class DisplayPreview:
-    """IDE preview through the virtual display; VO writeback is JPEG-encoded in hardware.
-
-    A software JPEG of 544x640 took about 0.13 s per frame on the board; showing a
-    480x640 frame here took 4.5 ms on average (91 fps loop).
-    """
+    """ISP channel 2 goes straight to VO; Python supplies only transparent OSD."""
 
     def __init__(self, width, height):
         from media.display import Display
 
-        Display.init(Display.VIRT, width=width, height=height, fps=60, to_ide=True)
         self.display = Display
+        self.width, self.height = width, height
+        self.canvas_width = (width + 15) & ~15
+        self.bound = False
+        self.overlay = None
+        try:
+            # 30 Hz is the verified native ISP + YUV + ARGB path on the 128M board.
+            Display.init(Display.VIRT, width=self.canvas_width, height=height, fps=30, to_ide=True)
+        except BaseException:
+            Display.deinit()
+            raise
 
-    def show_image(self, frame):
-        self.display.show_image(frame)
+    def prepare(self, sensor):
+        import image
+        from media.sensor import Sensor
+
+        # Channel 0 belongs to RGB565 detection; channel 1 belongs to recording.
+        # Keep this channel's field of view and size identical to channel 0.
+        sensor.set_framesize(width=self.width, height=self.height, chn=2,
+                             alignment=12, crop=USE_VGA_MODE)
+        sensor.set_pixformat(Sensor.YUV420SP, chn=2)
+        self.overlay = image.Image(self.canvas_width, self.height, image.ARGB8888)
+        self.begin_frame()
+        bind_info = sensor.bind_info(chn=2)
+        # VICAP reports the visible width (1080), but writes 1088-pixel rows.
+        # VO derives its read stride from the layer width, so it needs the pitch.
+        bind_info["rect"] = (0, 0, self.canvas_width, self.height)
+        self.display.bind_layer(**bind_info, layer=self.display.LAYER_VIDEO1)
+        self.bound = True
+        self.show_image(self.overlay)
+
+    def begin_frame(self):
+        self.overlay.clear()
+        if self.canvas_width != self.width:
+            # Hide undefined ISP padding; image coordinates retain their origin.
+            self.overlay.draw_rectangle(self.width, 0, self.canvas_width - self.width,
+                                        self.height, color=(255, 0, 0, 0), fill=True)
+        return self.overlay
+
+    def show_image(self, overlay):
+        self.display.show_image(overlay, layer=self.display.LAYER_OSD0)
+
+    def unbind(self):
+        if self.bound:
+            if not self.display.unbind_layer(self.display.LAYER_VIDEO1):
+                raise RuntimeError("Unbinding ISP preview channel failed")
+            # Release the last frame held by VO before VICAP destroys its pool.
+            self.display.disable_layer(self.display.LAYER_VIDEO1)
+            self.bound = False
 
     def deinit(self):
-        self.display.deinit()
+        try:
+            self.unbind()
+        finally:
+            self.display.deinit()
+            self.overlay = None
 
 
 def capture_color_frame(sensor, timeout_ms=FRAME_TIMEOUT_MS):
@@ -299,8 +352,9 @@ def validate_config():
         raise ValueError("RECORDING_STOP_TIMEOUT_MS must be an integer within 10..5000")
     if (not isinstance(RECORDING_DIR, str) or not RECORDING_DIR.startswith("/")
             or not RECORDING_DIR.strip("/") or "\x00" in RECORDING_DIR
-            or len((RECORDING_DIR.rstrip("/") + "/sc132gs_9999.mp4").encode()) >= 128):
-        raise ValueError("RECORDING_DIR must be an absolute directory; MP4 paths must fit in 127 bytes")
+            or len((RECORDING_DIR.rstrip("/") + "/sc132gs_9999/frame_999999.h264.part").encode()) >= 128):
+        raise ValueError("RECORDING_DIR must be an absolute directory; "
+                         "still image paths must fit in 127 bytes")
     if RECORDING_ENABLED and (PROBE_ONLY or RAW_CHECK_ENABLED):
         raise ValueError("RECORDING_ENABLED needs color capture; disable PROBE_ONLY and RAW_CHECK_ENABLED")
     validate_detection_config()
@@ -324,7 +378,7 @@ class ColorSampler:
                 from machine import TOUCH
 
                 self.touch_down = TOUCH.EVENT_DOWN
-                width, height = output_size()
+                width, height = preview_size()
                 self.touch = TOUCH(TOUCH.DEV_IDE, range_x=width, range_y=height)
             except (ImportError, AttributeError, OSError, RuntimeError) as error:
                 if str(error) == "IDE interrupt":
@@ -492,7 +546,8 @@ class PreviewControls:
             from machine import TOUCH
 
             self.touch_down = TOUCH.EVENT_DOWN
-            self.touch = TOUCH(TOUCH.DEV_IDE, range_x=self.width, range_y=self.height)
+            self.touch = TOUCH(TOUCH.DEV_IDE, range_x=(self.width + 15) & ~15,
+                               range_y=self.height)
         except (ImportError, AttributeError, OSError, RuntimeError) as error:
             if str(error) == "IDE interrupt":
                 raise
@@ -2238,7 +2293,7 @@ class RawCheck:
         if green_pair == "anti":
             if RAW_BLACK_LEVEL is not None and not dark and clipped <= 1.0:
                 print("[RAW] white needs WB gains R=%.2f B=%.2f under this light "
-                      "(firmware manual profile: R=1.12 B=2.51)" %
+                      "(compare with the active ISP manual profile)" %
                       (anti / signal[3], anti / signal[0]))
             else:
                 print("[RAW] no WB gain estimate: it needs RAW_BLACK_LEVEL and an "
@@ -2444,145 +2499,34 @@ class RecordingQueue:
         self.consumed += 1
 
 
-def h264_nals(data, size, offset=0):
-    """Iterate Annex B NAL ranges without copying the frame or growing a list."""
-    start = data.find(b"\x00\x00\x01", offset, size)
-    count = 0
-    while start >= 0:
-        payload = start + 3
-        following = data.find(b"\x00\x00\x01", payload, size)
-        end = size if following < 0 else following
-        while end > payload and data[end - 1] == 0:
-            end -= 1
-        if end > payload:
-            count += 1
-            if count > 64:
-                raise RecordingError("H.264 access unit exceeds 64 NALs")
-            yield payload, end
-        start = following
+class RecordingWriter:
+    """Own every still filesystem operation, including the scan and close.
 
-
-class FragmentedMp4:
-    """Streaming AVC MP4: one bounded fragment per frame, no growing sample table.
-
-    File methods are called only by RecordingWriter. No native MP4 binding is
-    used: its current firmware wrappers hold the GIL during disk I/O.
+    One self-contained Annex B file per stored frame (SPS + PPS + IDR), so a
+    still can be inspected on its own; nothing besides the frame files grows
+    with the recording length.
     """
 
-    def __init__(self, file, width, height, fps, limit):
-        import struct
-
-        self.pack = struct.pack
-        self.file = file
-        self.width, self.height = width, height
-        self.duration = 1000000 // fps
-        self.limit = limit
-        self.bytes = self.frames = 0
-        self.first_pts = None
-        self.limit_reached = False
-
-    def u32(self, value):
-        return self.pack(">I", value)
-
-    def box(self, kind, data):
-        return self.u32(len(data) + 8) + kind + data
-
-    def movie(self, slot):
-        sps = pps = None
-        for begin, end in h264_nals(slot.data, slot.header_size):
-            kind = slot.data[begin] & 31
-            if kind == 7:
-                sps = bytes(slot.view[begin:end])
-            elif kind == 8:
-                pps = bytes(slot.view[begin:end])
-        if sps is None or len(sps) < 4 or pps is None:
-            raise RecordingError("H.264 keyframe needs Annex B SPS and PPS headers")
-        box, u32, pack = self.box, self.u32, self.pack
-        matrix = pack(">9I", 0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000)
-        avcc = (b"\x01" + sps[1:4] + b"\xff\xe1" + pack(">H", len(sps)) + sps
-                + b"\x01" + pack(">H", len(pps)) + pps)
-        avc1 = (b"\x00" * 6 + pack(">H", 1) + b"\x00" * 16
-                + pack(">HHII", self.width, self.height, 0x480000, 0x480000)
-                + u32(0) + pack(">H", 1) + b"\x00" * 32 + pack(">HH", 24, 0xffff)
-                + box(b"avcC", avcc))
-        stbl = box(b"stbl", box(b"stsd", u32(0) + u32(1) + box(b"avc1", avc1))
-                   + box(b"stts", b"\x00" * 8) + box(b"stsc", b"\x00" * 8)
-                   + box(b"stsz", b"\x00" * 12) + box(b"stco", b"\x00" * 8))
-        dinf = box(b"dinf", box(b"dref", u32(0) + u32(1) + box(b"url ", u32(1))))
-        minf = box(b"minf", box(b"vmhd", u32(1) + b"\x00" * 8) + dinf + stbl)
-        mdhd = box(b"mdhd", b"\x00" * 12 + u32(1000000) + u32(0) + pack(">HH", 0x55c4, 0))
-        hdlr = box(b"hdlr", b"\x00" * 8 + b"vide" + b"\x00" * 12 + b"Video\x00")
-        mdia = box(b"mdia", mdhd + hdlr + minf)
-        tkhd = box(b"tkhd", u32(7) + b"\x00" * 8 + u32(1) + b"\x00" * 24
-                   + matrix + pack(">II", self.width << 16, self.height << 16))
-        mvhd = box(b"mvhd", b"\x00" * 12 + u32(1000000) + u32(0) + u32(0x10000)
-                   + pack(">H", 0x100) + b"\x00" * 10 + matrix + b"\x00" * 24 + u32(2))
-        mvex = box(b"mvex", box(b"trex", pack(">6I", 0, 1, 1, self.duration, 0, 0)))
-        return (box(b"ftyp", b"isom" + u32(0x200) + b"isomiso6avc1mp41")
-                + box(b"moov", mvhd + box(b"trak", tkhd + mdia) + mvex))
-
-    def fragment(self, pts, size, key, offset):
-        box, pack = self.box, self.pack
-        tfhd = box(b"tfhd", pack(">II", 0x20000, 1))
-        tfdt = box(b"tfdt", pack(">IQ", 0x1000000, pts))
-        flags = 0x02000000 if key else 0x01010000
-        trun = box(b"trun", pack(">6I", 0x701, 1, offset, self.duration, size, flags))
-        return box(b"moof", box(b"mfhd", pack(">II", 0, self.frames + 1))
-                   + box(b"traf", tfhd + tfdt + trun))
-
-    def write_all(self, data):
-        view = memoryview(data)
-        offset = 0
-        while offset < len(view):
-            count = self.file.write(view[offset:])
-            if count is None or count <= 0 or count > len(view) - offset:
-                raise RecordingError("Video write made no progress")
-            offset += count
-            self.bytes += count
-
-    def write(self, slot):
-        if self.first_pts is None and not slot.key:
-            raise RecordingError("MP4 must start with an H.264 keyframe")
-        payload_size = 0
-        for begin, end in h264_nals(slot.data, slot.size, slot.header_size):
-            payload_size += end - begin + 4
-        if payload_size == 0:
-            raise RecordingError("H.264 frame contains no Annex B NALs")
-        movie = self.movie(slot) if self.first_pts is None else b""
-        first_pts = slot.pts if self.first_pts is None else self.first_pts
-        pts = slot.pts - first_pts
-        moof = self.fragment(pts, payload_size, slot.key, 0)
-        moof = self.fragment(pts, payload_size, slot.key, len(moof) + 8)
-        # Reserve the entire fragment INCLUDING all MP4 overhead before writing
-        # its first byte. No final index/trailer is appended on close.
-        required = len(movie) + len(moof) + 8 + payload_size
-        if self.bytes + required > self.limit:
-            self.limit_reached = True
-            return False
-        self.first_pts = first_pts
-        self.write_all(movie)
-        self.write_all(moof)
-        self.write_all(self.u32(payload_size + 8) + b"mdat")
-        for begin, end in h264_nals(slot.data, slot.size, slot.header_size):
-            self.write_all(self.u32(end - begin))
-            self.write_all(slot.view[begin:end])
-        self.frames += 1
-        return True
-
-
-class RecordingWriter:
-    """Own every filesystem operation, including scan, flush and close."""
-
     STORAGE_LIMIT_BYTES = 2000000000
+    RUN_PREFIX = "sc132gs_"
+    STILL_FORMAT = "frame_%06d.h264"
 
-    def __init__(self, queue, width, height, fps):
+    def __init__(self, queue):
         self.queue = queue
-        self.width, self.height, self.fps = width, height, fps
         self.directory = RECORDING_DIR.rstrip("/")
-        self.path = None
+        self.path = None            # This session's run directory.
         self.stop = self.done = self.limit_reached = False
         self.error = None
         self.frames = self.bytes = self.existing_bytes = 0
+
+    @staticmethod
+    def entry_bytes(entry, base):
+        """Sizes come from the directory entry; only regular files are counted."""
+        if entry[1] & 0xf000 != 0x8000:
+            raise RecordingError("Recording directory must contain only regular files")
+        if len(entry) >= 4:
+            return entry[3]
+        return os.stat(base + "/" + entry[0])[6]
 
     def storage_path(self):
         import errno
@@ -2596,30 +2540,85 @@ class RecordingWriter:
                 raise RecordingError("Recording directory is not a directory")
         index = 0
         # ilistdir streams entries rather than allocating a list proportional to
-        # the recording history. Count ALL files in this dedicated directory.
+        # the recording history. Every run directory and every stray file counts
+        # against the budget, and an unknown directory is an error because its
+        # frames could not be accounted for.
         for entry in os.ilistdir(self.directory):
             name, kind = entry[0], entry[1]
-            if kind & 0xf000 != 0x8000:
-                raise RecordingError("Recording directory must contain only regular files")
-            size = entry[3] if len(entry) >= 4 else os.stat(self.directory + "/" + name)[6]
-            self.existing_bytes += size
+            if kind & 0xf000 == 0x4000:
+                if (not name.startswith(self.RUN_PREFIX) or len(name) != 12
+                        or not name[8:].isdigit()):
+                    raise RecordingError("Unexpected subdirectory in %s: %s" %
+                                         (self.directory, name))
+                run_dir = self.directory + "/" + name
+                for child in os.ilistdir(run_dir):
+                    self.existing_bytes += self.entry_bytes(child, run_dir)
+                    if self.existing_bytes >= self.STORAGE_LIMIT_BYTES:
+                        self.limit_reached = True
+                        return None
+                index = max(index, int(name[8:]))
+                continue
+            self.existing_bytes += self.entry_bytes(entry, self.directory)
             if self.existing_bytes >= self.STORAGE_LIMIT_BYTES:
                 self.limit_reached = True
                 return None
-            if (name.startswith("sc132gs_") and name.endswith(".mp4")
-                    and len(name) == 16 and name[8:12].isdigit()):
-                index = max(index, int(name[8:12]))
         if index >= 9999:
-            raise RecordingError("No unused sc132gs_NNNN.mp4 name")
-        return "%s/sc132gs_%04d.mp4" % (self.directory, index + 1)
+            raise RecordingError("No unused sc132gs_NNNN directory name")
+        return "%s/sc132gs_%04d" % (self.directory, index + 1)
+
+    def write_still(self, slot):
+        """Write one access unit; the budget is checked before the first byte."""
+        if self.bytes + slot.size > self.STORAGE_LIMIT_BYTES - self.existing_bytes:
+            return False
+        path = "%s/%s" % (self.path, self.STILL_FORMAT % self.frames)
+        partial = path + ".part"
+        file = open(partial, "wb")
+        try:
+            offset = 0
+            while offset < slot.size:
+                count = file.write(slot.view[offset:slot.size])
+                if count is None or count <= 0 or count > slot.size - offset:
+                    raise RecordingError("Still write made no progress")
+                offset += count
+            file.flush()
+        finally:
+            file.close()
+        # Rename only after the bytes are on disk, so a still is never partial.
+        os.rename(partial, path)
+        self.frames += 1
+        self.bytes += slot.size
+        return True
+
+    def summary_path(self):
+        return None if self.path is None else self.path + "/summary.json"
+
+    def write_summary(self):
+        """Mark the run finished, so a host puller knows every file is closed."""
+        path = self.summary_path()
+        if path is None:
+            return
+        record = {"version": 1, "finished": True, "stills": self.frames,
+                  "bytes": self.bytes, "limit_reached": self.limit_reached,
+                  "error": self.error}
+        try:
+            file = open(path + ".part", "w")
+            try:
+                file.write(json.dumps(record) + "\n")
+                file.flush()
+            finally:
+                file.close()
+            os.rename(path + ".part", path)
+        except Exception as error:
+            # The run is recorded as failed rather than silently unfinished.
+            if self.error is None:
+                self.error = "Still summary: %s" % error
 
     def run(self):
-        file = None
         try:
             self.path = self.storage_path()
             if self.path is None:
                 return
-            muxer = None
+            os.mkdir(self.path)
             while not self.limit_reached:
                 slot = self.queue.front()
                 if slot is None:
@@ -2628,29 +2627,14 @@ class RecordingWriter:
                     time.sleep_ms(2)
                     continue
                 try:
-                    if file is None:
-                        file = open(self.path, "wb")
-                        muxer = FragmentedMp4(file, self.width, self.height, self.fps,
-                                              self.STORAGE_LIMIT_BYTES - self.existing_bytes)
-                    if not muxer.write(slot):
+                    if not self.write_still(slot):
                         self.limit_reached = True
-                    self.frames, self.bytes = muxer.frames, muxer.bytes
                 finally:
-                    if muxer is not None:
-                        self.frames, self.bytes = muxer.frames, muxer.bytes
                     self.queue.retire()
         except BaseException as error:
-            self.error = "Video writer: %s" % error
+            self.error = "Still writer: %s" % error
         finally:
-            # Never hold queue locks or an encoder frame during these syscalls.
-            # CanMV POSIX file write/flush/close release the interpreter GIL.
-            if file is not None:
-                for action in (file.flush, file.close):
-                    try:
-                        action()
-                    except BaseException as error:
-                        if self.error is None:
-                            self.error = "Video writer close: %s" % error
+            self.write_summary()
             self.done = True
 
 
@@ -2667,7 +2651,6 @@ class VideoRecorder:
         self.header_size = 0
         self.header_group = False
         self.last_pts = self.last_stream_ms = None
-        self.need_idr = True
         self.idr_requested = False
         self.enqueued = self.dropped = self.oversized = 0
         self.limit_reported = False
@@ -2697,9 +2680,10 @@ class VideoRecorder:
         self.encoder = Encoder()
         self.stream = StreamData()
         self.encoder.SetOutBufs(self.MAX_STREAMS_PER_POLL, width, height)
+        # gopLen=1 asks for all-intra: every stored still must decode on its own.
         attr = ChnAttrStr(Encoder.PAYLOAD_TYPE_H264, Encoder.H264_PROFILE_MAIN,
                           width, height, bit_rate=RECORDING_BITRATE_KBPS,
-                          gopLen=RECORDING_FPS, src_frame_rate=source_fps,
+                          gopLen=1, src_frame_rate=source_fps,
                           dst_frame_rate=RECORDING_FPS)
         self.encoder.Create(attr)
         self.created = True
@@ -2707,21 +2691,24 @@ class VideoRecorder:
                                       (VIDEO_ENCODE_MOD_ID, VENC_DEV_ID, self.encoder.chn))
         self.encoder.Start()
         self.started = True
-        writer = RecordingWriter(self.queue, width, height, RECORDING_FPS)
+        writer = RecordingWriter(self.queue)
         _thread.start_new_thread(writer.run, ())
         self.writer = writer
-        print("[RECORD] H.264 fragmented MP4 %dx%d target_fps=%d bitrate_kbps=%d; "
-              "queue=%d x %d bytes, directory cap=2000000000 bytes; clean ISP image" %
+        print("[RECORD] H.264 stills %dx%d stills_per_second=%d bitrate_kbps=%d; "
+              "queue=%d x %d bytes, directory cap=2000000000 bytes; "
+              "one self-contained SPS/PPS/IDR file per frame" %
               (width, height, RECORDING_FPS, RECORDING_BITRATE_KBPS,
                RECORDING_QUEUE_FRAMES, RECORDING_FRAME_BYTES))
 
-    def drop(self, oversized=False):
-        self.dropped += 1
-        self.oversized += int(oversized)
-        self.need_idr = True
+    def request_idr(self):
         if not self.idr_requested:
             self.encoder.RequestIDR()
             self.idr_requested = True
+
+    def drop(self, oversized=False):
+        # A dropped keyframe needs no IDR request: the stream is already all-intra.
+        self.dropped += 1
+        self.oversized += int(oversized)
 
     def copy_stream(self):
         if not 0 <= self.stream.pack_cnt <= len(self.stream.data):
@@ -2742,18 +2729,20 @@ class VideoRecorder:
             if kind not in (self.encoder.STREAM_TYPE_I, self.encoder.STREAM_TYPE_P):
                 raise RecordingError("Unexpected H.264 stream type %s" % kind)
             key = kind == self.encoder.STREAM_TYPE_I
-            if key:
-                self.idr_requested = False
             pts = self.stream.pts[index]
             if self.last_pts is not None and pts <= self.last_pts:
                 raise RecordingError("H.264 capture timestamps did not increase")
             self.last_pts = pts
-            if self.need_idr and not key:
+            if not key:
+                # A still is one self-contained picture; a P frame would depend on
+                # frames that are not stored, so drop it and ask for an IDR.
                 self.dropped += 1
+                self.request_idr()
                 continue
-            if key and not self.header_size:
+            self.idr_requested = False
+            if not self.header_size:
                 raise RecordingError("First H.264 I-frame has no SPS/PPS headers")
-            header_size = self.header_size if key else 0
+            header_size = self.header_size
             if size <= 0 or size + header_size > RECORDING_FRAME_BYTES:
                 self.drop(oversized=True)
                 continue
@@ -2768,7 +2757,6 @@ class VideoRecorder:
             slot.pts, slot.key = pts, key
             self.queue.publish()
             self.enqueued += 1
-            self.need_idr = False
 
     def stop_encoder(self):
         actions = []
@@ -2789,7 +2777,7 @@ class VideoRecorder:
                 if error is None:
                     error = failure
         if error is not None:
-            raise RecordingError("Video encoder cleanup: %s" % error)
+            raise RecordingError("H.264 encoder cleanup: %s" % error)
 
     def check_writer(self):
         if self.writer is not None and self.writer.error is not None:
@@ -2829,10 +2817,10 @@ class VideoRecorder:
     def check_output(self):
         self.check_writer()
         if self.enqueued == 0 and not (self.writer is not None and self.writer.limit_reached):
-            raise RecordingError("Capture ended without any H.264 video frames")
+            raise RecordingError("Capture ended without any H.264 still frames")
 
     def report(self):
-        print("[RECORD] written=%d queued=%d dropped=%d oversized=%d peak_pending=%d" %
+        print("[RECORD] stills=%d queued=%d dropped=%d oversized=%d peak_pending=%d" %
               (self.frames, self.queue.produced - self.queue.consumed, self.dropped,
                self.oversized, self.queue.peak))
 
@@ -2856,13 +2844,13 @@ class VideoRecorder:
                     break
                 time.sleep_ms(10)
             if not self.writer.done:
-                error = RecordingError("Video writer still finishing after %d ms; "
+                error = RecordingError("Still writer still finishing after %d ms; "
                                        "its buffers remain owned by the background thread" %
                                        RECORDING_STOP_TIMEOUT_MS)
             elif self.writer.error is not None and error is None:
                 error = RecordingError(self.writer.error)
             if self.writer.done:
-                print("[RECORD] closed %s: video_frames=%d file_bytes=%d directory_bytes=%d "
+                print("[RECORD] closed %s: stills=%d still_bytes=%d directory_bytes=%d "
                       "dropped=%d peak_pending=%d" %
                       (self.writer.path, self.frames, self.writer.bytes,
                        self.writer.existing_bytes + self.writer.bytes, self.dropped, self.queue.peak))
@@ -2938,7 +2926,7 @@ def checked_color_frame(sensor):
 
 
 def capture_frames(sensor, display, sampler=None, monitor=None, detector=None, recorder=None, controls=None):
-    """Count every frame; copies to the preview display are rate-limited by PREVIEW_FPS."""
+    """Measure RGB565 frames; refresh OSD over the independent ISP video preview."""
     width, height = output_size()
     preview_interval_ms = 1000 // PREVIEW_FPS
     frames = 0
@@ -2971,15 +2959,16 @@ def capture_frames(sensor, display, sampler=None, monitor=None, detector=None, r
         now = time.ticks_ms()
         if display is not None and (
                 previewed is None or time.ticks_diff(now, previewed) >= preview_interval_ms):
+            overlay = display.begin_frame()
             if detector is not None:
-                detector.draw(frame)
+                detector.draw(overlay)
             if sampler is not None:
-                sampler.draw(frame, interactive=controls is None or controls.mode == "color")
+                sampler.draw(overlay, interactive=controls is None or controls.mode == "color")
             if detector is not None:
-                detector.draw_search_rois(frame)
+                detector.draw_search_rois(overlay)
             if controls is not None:
-                controls.draw(frame)
-            display.show_image(frame)
+                controls.draw(overlay)
+            display.show_image(overlay)
             previewed = now
         if recorder is not None:
             recorder.poll()
@@ -3010,6 +2999,9 @@ def release_resources(sensor, display, sampler=None, detector=None, recorder=Non
         actions.append(("Python detector", detector.close))
     if sampler is not None:
         actions.append(("color touch", sampler.deinit))
+    if display is not None:
+        # Detach VO before stopping the VICAP channel which supplies its frames.
+        actions.append(("ISP preview link", display.unbind))
     if sensor is not None:
         # Explicit cleanup must report native failures; is_del=True would
         # suppress them and could falsely report a completed capture.
@@ -3070,6 +3062,9 @@ def main():
         from media.sensor import Sensor
 
         sensor = dart_board.camera_sensor(vga=USE_VGA_MODE)
+        # Sensor.run() submits this mode before VICAP init. Select XML/JSON
+        # explicitly: the BIN database does not contain edits to scene JSON.
+        sensor._database_parse_mode = Sensor.DATABASE_PARSE_XML_JSON
         sensor.reset()
         stage = "firmware sensor mode"
         report_sensor_mode(sensor, dart_board)
@@ -3110,9 +3105,10 @@ def main():
             state = "on" if AUTO_WHITE_BALANCE else "off"
             print("[INFO] ISP configuration: AE=off AWB=%s WB=%s 3DNR=%s" %
                   (state, state, "on" if ISP_3DNR_ENABLED else "off"))
+            print("[INFO] ISP database: XML/JSON from /bin/sc132gs-%s (manual scene for fixed WB)" %
+                  ("640x480" if USE_VGA_MODE else "1080x1280"))
             if not AUTO_WHITE_BALANCE:
-                print("[INFO] AWB off keeps the profile's fixed WB gains (R 1.12, B 2.51); "
-                      "expect a blue-violet cast under this lighting")
+                print("[INFO] AWB off: fixed white-balance gains come from the active manual ISP scene")
             if not USE_VGA_MODE:
                 print("[INFO] sensor 1080x1280 full view -> %dx%d RGB565 (%s)" %
                       (output_size() + ("native, rows packed from the 1088-pixel ISP pitch"
@@ -3126,8 +3122,13 @@ def main():
         if PREVIEW_ENABLED and not RAW_CHECK_ENABLED:
             stage = "IDE preview initialization"
             display = DisplayPreview(*output_size())
-            print("[INFO] IDE preview: virtual display %dx%d, hardware JPEG; frames copied "
-                  "at most %d fps" % (output_size() + (PREVIEW_FPS,)))
+            display.prepare(sensor)
+            print("[INFO] IDE preview: ISP YUV channel 2 -> virtual display %dx%d, hardware JPEG (30 Hz); "
+                  "transparent overlays at most %d fps; RGB565 channel 0 for detection / sampling" %
+                  (preview_size() + (PREVIEW_FPS,)))
+            if preview_size() != output_size():
+                print("[INFO] preview row pitch=%d, visible width=%d; right padding is black" %
+                      (preview_size()[0], output_size()[0]))
 
         stage = "MIPI / ISP stream start"
         sensor.run()

@@ -199,6 +199,14 @@ private:
     static std::uint32_t raw_sample(std::uint32_t x, std::uint32_t y) {
         return foreground(x, y) ? 800 : 160;
     }
+    // CanMV luma of the RGB565 scene: replicate 5/6/5 bits, (38R + 75G + 15B) >> 7.
+    static std::uint32_t color_luma(Scene scene, std::uint32_t x, std::uint32_t y) {
+        const std::uint32_t lamp = scene == Scene::kColorLamp ? 0x2EED : 0xFFFF;
+        const std::uint32_t value = foreground(x, y) ? lamp : 0x10A3;
+        const std::uint32_t r5 = value >> 11, g6 = (value >> 5) & 0x3F, b5 = value & 0x1F;
+        const std::uint32_t r = (r5 << 3) | (r5 >> 2), g = (g6 << 2) | (g6 >> 4), b = (b5 << 3) | (b5 >> 2);
+        return (r * 38 + g * 75 + b * 15) >> 7;
+    }
     static std::expected<std::unique_ptr<camera::ICamera>, camera::CameraError>
         create(const void* context) noexcept {
         return std::unique_ptr<camera::ICamera>{new Camera{*static_cast<const Case*>(context)}};
@@ -279,11 +287,11 @@ public:
         assert(log.find("op=detector_prepare result=ok") != std::string::npos);
         assert((log.find("module=vision op=prepare result=unsupported_format") != std::string::npos)
                == (c.vision && !color));
-        assert((log.find("module=recorder op=start result=unsupported_format") != std::string::npos)
-               == (c.record && color));
+        // Every recorder format accepts both camera formats.
+        assert(log.find("module=recorder op=start result=unsupported_format") == std::string::npos);
         if (c.pwm_failure)
             assert(log.find("module=servo op=stop operation=fake_write") != std::string::npos);
-        if (!c.pwm_failure && !(c.vision && !color) && !(c.record && color))
+        if (!c.pwm_failure && !(c.vision && !color))
             assert(log.find("level=ERROR") == std::string::npos);
 
         // Servo output requires accepted vision; it maps the lamp centroid
@@ -302,7 +310,7 @@ public:
         if (!vision)
             assert(observations.find(",none,0,") != std::string::npos); // Frames without detection.
 
-        if (!c.record || color) {
+        if (!c.record) {
             assert(!std::filesystem::exists(root / "records/rec_0001"));
             std::filesystem::remove_all(root);
             return;
@@ -324,7 +332,10 @@ public:
         for (std::size_t offset = 0; offset < image.size(); offset += record) {
             assert(image.substr(offset, header.size()) == header);
             for (std::size_t i = 0; i < payload; ++i) {
-                const auto expected = pbm ? 0 : raw_sample(i % kWidth, i / kWidth) >> 2;
+                const auto x = static_cast<std::uint32_t>(i % kWidth), y = static_cast<std::uint32_t>(i / kWidth);
+                const auto expected = pbm ? 0U
+                                    : color ? color_luma(c.scene, x, y)
+                                            : raw_sample(x, y) >> 2;
                 assert(static_cast<unsigned char>(image[offset + header.size() + i]) == expected);
             }
         }
@@ -347,6 +358,7 @@ int main() {
     Test::run({Test::Scene::kColorLamp, true, true, false, false});
     Test::run({Test::Scene::kColorLamp, true, true, true, false});
     Test::run({Test::Scene::kColorWhite, true, true, false, false});
-    // Recording requested on a color camera: reported and disabled, vision continues.
+    // Recording on a color camera alongside vision; still images store CanMV luma.
     Test::run({Test::Scene::kColorLamp, true, true, false, true});
+    Test::run({Test::Scene::kColorWhite, false, false, false, true, Format::kPgm});
 }

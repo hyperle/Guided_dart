@@ -120,6 +120,8 @@ void Player::show_frame(int index) {
     const QImage image = read_frame_image(frame, image_error);
     if (image.isNull()) {
         view_->set_frame({}); // Never retain the previous image under the next frame's log.
+        // Say so on the canvas: an unavailable frame must not read as a black video frame.
+        view_->set_message(QStringLiteral("Frame unavailable\n%1").arg(image_error));
         details_ += QStringLiteral("\nIMAGE ERROR: ") + image_error;
     } else {
         view_->set_frame(image, ImageView::overlay_for(frame, image.size()));

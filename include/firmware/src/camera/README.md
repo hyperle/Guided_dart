@@ -122,21 +122,46 @@ C ABI 已升至 6，移除了相机二值阈值配置；相机消费者与 CanMV
 
 The SC132GS image routes the sensor to CSI0 (4 lanes). The SDK probe prefers the
 highest frame rate (640×480@240), so an automatic request re-probes the sensor's
-default mode, 1080×1280@120. The backend mirrors the board-verified CanMV setup:
-`VICAP_WORK_OFFLINE_MODE` with four VICAP-owned RAW input buffers; every ISP block
-except AE, AWB/WB, 3DNR, AF and HDR; one YUV420SP channel at 480×640 with no crop
-window, so the ISP scales the whole view (`pixel_aspect` 1.125). Outputs at the
-native 1080 width are rejected: on CanMV they stalled the ISP and wedged stop().
-This SDK ignores a caller-supplied channel pool, so the channel pool is VICAP's;
-start() adopts it from the first frame and maps each block's luma plane (rows at a
-16-pixel pitch). Each frame's luma is copied into the lease slot and the dump is
-released at once, as on the RAW path. Mirror and AUTO exposure are rejected.
+default mode, 1080×1280@120. The ISP runs `VICAP_WORK_ONLINE_MODE` (RAW never goes
+through DDR) with every block except AE, AWB/WB, 3DNR, AF and HDR, and one channel
+with no crop window. `--camera-size` selects its output: by default the ISP scales
+the whole view to 480×640 (`pixel_aspect` 1.125); `1080x1280` is the native image
+(`pixel_aspect` 1.0). The default format is RGB565, packed on the CPU from the ISP
+RGB888 channel exactly as CanMV's `cvt_565` does; `--camera-format y8` reads the
+luma plane of a YUV420SP channel instead. The ISP writes rows at a 16-pixel pitch
+(1088 for 1080). This SDK ignores a caller-supplied channel pool, so the channel
+pool is VICAP's; start() adopts it from the first frame and maps the read plane of
+each block. Each frame is converted into the lease slot and the dump is released
+at once. Mirror and AUTO exposure are rejected.
+
+Native RGB888 is DDR-bandwidth bound. Board measurements, 2026-11-16, native
+RGB565, capture only (the ISP output PTS show every lost sensor frame):
+
+| DDR / ISP mode | delivered | CPU per frame (invalidate + convert) |
+|---|---|---|
+| LPDDR4 1600, offline | 80 fps (every third frame lost) | 0.65 + 4.4 ms |
+| LPDDR4 2667, offline | ~110 fps (about 1 in 12 lost) | 0.65 + 3.9 ms |
+| LPDDR4 2667, online | 120.0 fps, no loss | 0.64 + 3.7 ms |
+
+With the CPU idle the offline ISP delivered all 120 fps even on DDR 1600, and a
+private 4 MB memcpy per frame (never touching VICAP memory) caused the same loss,
+so the loss is DDR contention, not a VICAP buffer problem. The firmware therefore
+needs the DDR 2667 U-Boot setting (kRTOSSDK `k230d_rtos_dart_v1_defconfig`, both
+branches). 480×640 runs 120.0 fps in either mode; native Y8 runs 120 fps.
+
+The H.264 encoder derives its input row stride from the picture width and maps
+each plane from a page-aligned address, ignoring the frame's stride field. A
+1080-wide picture aborted in the VPU MMU (or came out sheared), so the recorder
+encodes the 16-aligned width: native recordings are 1088×1280, with the last
+column repeated into the 8 padding columns. Each H.264 write slot holds up to
+w×h×2 bytes (about 2.8 MB at native), so native recording needs `--rec-queue 8`
+or so; the default 32 slots do not fit in memory.
 
 Exposure lines go through `kd_mpi_sensor_intg_time_set` (one line is 1/(120×1350) s,
 about 6.17 µs; at most 1342 lines) and are read back; `--gain X` sets the analog
 gain (1..28.5) through `kd_mpi_sensor_again_set`. Frame timing is unchanged.
 
-Board results, 2026-11-14 (RTOS_K230D_Dart_V1_SC132GS image, `dart_app`):
+Earlier board results, 2026-11-14 (Y8 output, offline ISP, DDR 1600, `dart_app`):
 capture held 120.0 fps for minutes with clean stop and repeated restarts. With
 `--exp 400` and the initialized gain the luma range was 71..93; `--exp 1300
 --gain 8` gave mean 142 (p1..p99 103..178) indoors. Recording to `/data`: PGM

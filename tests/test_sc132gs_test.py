@@ -26,6 +26,7 @@ class Sc132gsTest(unittest.TestCase):
         self.default_output_monitor_enabled = self.script.OUTPUT_MONITOR_ENABLED
         self.default_native_full_frame = self.script.NATIVE_FULL_FRAME
         self.default_preview_fps = self.script.PREVIEW_FPS
+        self.default_auto_white_balance = self.script.AUTO_WHITE_BALANCE
         self.script.CHECK_CHIP_ID = True
         self.script.PROBE_ONLY = False
         self.script.USE_VGA_MODE = True
@@ -61,13 +62,20 @@ class Sc132gsTest(unittest.TestCase):
         self.sensor.again.return_value = 0
         self.sensor.exposure.return_value = True
         self.sensor.snapshot.side_effect = self.snapshot
+        self.sensor.bind_info.return_value = {"src": (7, 0, 2), "rect": (0, 0, 640, 480),
+                                              "pix_format": 6}
         self.board = SimpleNamespace(
             CAMERA_NAME="SC132GS", CAMERA_I2C=1, CAMERA_CSI=0,
             CAMERA_MODE=7, CAMERA_VGA_MODE=11,
             camera_probe=Mock(return_value=(0x30, 0x0132)),
             camera_sensor=Mock(return_value=self.sensor),
         )
-        self.display = SimpleNamespace(VIRT=0, init=Mock(), show_image=Mock(), deinit=Mock())
+        self.overlay = Mock()
+        self.display = SimpleNamespace(
+            VIRT=0, LAYER_VIDEO1=1, LAYER_OSD0=3, init=Mock(),
+            bind_layer=Mock(), unbind_layer=Mock(return_value=True), disable_layer=Mock(),
+            prepare=Mock(), begin_frame=Mock(return_value=self.overlay), unbind=Mock(),
+            show_image=Mock(), deinit=Mock())
         self.preview_type = self.script.DisplayPreview
         self.preview_factory = Mock(return_value=self.display)
         self.script.DisplayPreview = self.preview_factory
@@ -78,11 +86,14 @@ class Sc132gsTest(unittest.TestCase):
             sleep_ms=Mock(),
         )
         sensor_module = ModuleType("media.sensor")
-        sensor_module.Sensor = SimpleNamespace(RGB565=2, RGB888=3)
+        sensor_module.Sensor = SimpleNamespace(RGB565=2, RGB888=3, YUV420SP=6,
+                                               DATABASE_PARSE_XML_JSON=0)
         display_module = ModuleType("media.display")
         display_module.Display = self.display
         image_module = ModuleType("image")
         image_module.RGB565 = 5
+        image_module.ARGB8888 = 8
+        image_module.Image = Mock(return_value=self.overlay)
         self.modules = {"dart_board": self.board, "media": ModuleType("media"),
                         "media.sensor": sensor_module, "media.display": display_module,
                         "image": image_module}
@@ -158,7 +169,7 @@ class Sc132gsTest(unittest.TestCase):
         self.assertNotIn("[PASS] capture:", self.output)
         self.assert_released()
 
-    def test_auto_white_balance_is_the_default_and_applied_before_stream_start(self):
+    def test_auto_white_balance_is_applied_before_stream_start_when_enabled(self):
         bits = self.sensor._dev_attr.pipe_ctrl.bits
 
         def reset():
@@ -169,10 +180,6 @@ class Sc132gsTest(unittest.TestCase):
 
         self.sensor.reset.side_effect = reset
         self.sensor.run.side_effect = run
-        spec = importlib.util.spec_from_file_location("sc132gs_defaults", SCRIPT)
-        defaults = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(defaults)
-        self.assertIs(defaults.AUTO_WHITE_BALANCE, True)
         self.run_main()
         self.sensor.run.assert_called_once_with()
         self.assertIn("AE=off AWB=on WB=on", self.output)
@@ -203,7 +210,7 @@ class Sc132gsTest(unittest.TestCase):
         self.assertLess(methods.index("run"), methods.index("exposure"))
         self.assertLess(methods.index("exposure"), methods.index("snapshot"))
         self.assertIn("AE=off AWB=off WB=off", self.output)
-        self.assertIn("fixed WB gains (R 1.12, B 2.51)", self.output)
+        self.assertIn("fixed white-balance gains come from the active manual ISP scene", self.output)
         self.assertIn("[PASS] capture:", self.output)
 
     def test_missing_isp_controls_fail_before_stream_start(self):
@@ -564,8 +571,8 @@ class Sc132gsTest(unittest.TestCase):
         self.sensor.stop.assert_called_once_with()
         self.assertIn("NATIVE_FULL_FRAME=False for 480x640", self.output)
 
-    def test_scaled_full_view_is_the_default(self):
-        self.assertIs(self.default_native_full_frame, False)
+    def test_native_full_view_is_the_default(self):
+        self.assertIs(self.default_native_full_frame, True)
         self.assertEqual(self.default_preview_fps, 60)
 
     def test_preview_is_rate_limited_while_counting_every_frame(self):
@@ -691,23 +698,99 @@ class Sc132gsTest(unittest.TestCase):
         self.script.time.sleep_ms.assert_called_once_with(100)
         self.sensor.run.assert_not_called()
 
-    def test_display_preview_uses_the_virtual_display_with_hardware_jpeg(self):
+    def test_display_preview_binds_isp_yuv_and_uses_a_transparent_overlay(self):
         with patch.dict(sys.modules, self.modules):
-            preview = self.preview_type(480, 640)
-        self.display.init.assert_called_once_with(0, width=480, height=640, fps=60, to_ide=True)
-        preview.show_image(self.frame)
-        self.display.show_image.assert_called_once_with(self.frame)
+            preview = self.preview_type(640, 480)
+            preview.prepare(self.sensor)
+        self.display.init.assert_called_once_with(0, width=640, height=480, fps=30, to_ide=True)
+        self.sensor.set_framesize.assert_called_once_with(
+            width=640, height=480, chn=2, alignment=12, crop=True)
+        self.sensor.set_pixformat.assert_called_once_with(6, chn=2)
+        self.sensor.bind_info.assert_called_once_with(chn=2)
+        self.display.bind_layer.assert_called_once_with(
+            src=(7, 0, 2), rect=(0, 0, 640, 480), pix_format=6, layer=1)
+        self.modules["image"].Image.assert_called_once_with(640, 480, 8)
+        self.overlay.clear.assert_called_once_with()
+        self.assertIs(preview.begin_frame(), self.overlay)
+        self.assertEqual(self.overlay.clear.call_count, 2)
+        self.display.show_image.assert_called_once_with(self.overlay, layer=3)
         preview.deinit()
+        self.display.unbind_layer.assert_called_once_with(1)
+        self.display.disable_layer.assert_called_once_with(1)
         self.display.deinit.assert_called_once_with()
 
-    def test_main_previews_every_due_frame_through_the_display(self):
+    def test_main_previews_isp_video_and_only_copies_overlay_frames(self):
         self.script.DisplayPreview = self.preview_type
+        order = Mock()
+        order.attach_mock(self.display.unbind_layer, "unbind")
+        order.attach_mock(self.display.disable_layer, "disable")
+        order.attach_mock(self.sensor.stop, "sensor_stop")
         self.run_main()
-        self.display.init.assert_called_once_with(0, width=640, height=480, fps=60, to_ide=True)
-        self.assertEqual(self.display.show_image.call_args_list, [call(self.frame)] * 4)
+        self.display.init.assert_called_once_with(0, width=640, height=480, fps=30, to_ide=True)
+        self.assertEqual(self.display.show_image.call_args_list,
+                         [call(self.overlay, layer=3)] * 5)
+        self.sensor.bind_info.assert_called_once_with(chn=2)
+        self.assertEqual(self.overlay.clear.call_count, 5)
         self.assert_released()
-        self.assertIn("virtual display 640x480, hardware JPEG", self.output)
+        self.assertLess(order.mock_calls.index(call.unbind(1)),
+                        order.mock_calls.index(call.disable(1)))
+        self.assertLess(order.mock_calls.index(call.disable(1)),
+                        order.mock_calls.index(call.sensor_stop()))
+        self.assertIn("ISP YUV channel 2 -> virtual display 640x480, hardware JPEG", self.output)
         self.assertIn("[PASS] capture:", self.output)
+
+    def test_isp_preview_matches_full_frame_without_cropping(self):
+        self.script.USE_VGA_MODE = False
+        with patch.dict(sys.modules, self.modules):
+            preview = self.preview_type(1080, 1280)
+            preview.prepare(self.sensor)
+        self.sensor.set_framesize.assert_called_once_with(
+            width=1080, height=1280, chn=2, alignment=12, crop=False)
+        self.display.init.assert_called_once_with(0, width=1088, height=1280, fps=30, to_ide=True)
+        self.modules["image"].Image.assert_called_once_with(1088, 1280, 8)
+        self.assertEqual(self.display.bind_layer.call_args.kwargs["rect"], (0, 0, 1088, 1280))
+        self.overlay.draw_rectangle.assert_called_once_with(
+            1080, 0, 8, 1280, color=(255, 0, 0, 0), fill=True)
+        preview.deinit()
+
+    def test_native_color_sampling_uses_padded_preview_coordinates(self):
+        factory = self.configure_color_sampling()
+        self.script.USE_VGA_MODE = False
+        self.script.NATIVE_FULL_FRAME = True
+        with patch.dict(sys.modules, self.modules), contextlib.redirect_stdout(io.StringIO()):
+            sampler = self.script.ColorSampler()
+            sampler.start()
+            sampler.select_point(1087, 50)
+        factory.assert_called_once_with(3, range_x=1088, range_y=1280)
+        self.assertEqual(sampler.corner, (1079, 50))
+        sampler.deinit()
+
+    def test_native_detection_controls_use_padded_preview_coordinates(self):
+        factory = self.configure_color_sampling()
+        with patch.dict(sys.modules, self.modules), contextlib.redirect_stdout(io.StringIO()):
+            controls = self.script.PreviewControls(Mock(width=1080, height=1280))
+            controls.start()
+        factory.assert_called_once_with(3, range_x=1088, range_y=1280)
+        controls.deinit()
+
+    def test_preview_bind_failure_still_releases_resources(self):
+        self.script.DisplayPreview = self.preview_type
+        self.display.bind_layer.side_effect = OSError("bind failed")
+        with self.assertRaisesRegex(OSError, "bind failed"):
+            self.run_main()
+        self.sensor.run.assert_not_called()
+        self.sensor.stop.assert_called_once_with()
+        self.display.unbind_layer.assert_not_called()
+        self.display.deinit.assert_called_once_with()
+
+    def test_manual_white_balance_is_the_default(self):
+        self.assertIs(self.default_auto_white_balance, False)
+
+    def test_xml_json_database_is_selected_before_stream_start(self):
+        self.sensor.run.side_effect = lambda: self.assertEqual(self.sensor._database_parse_mode, 0)
+        self.run_main()
+        self.sensor.run.assert_called_once_with()
+        self.assertIn("ISP database: XML/JSON from /bin/sc132gs-640x480", self.output)
 
     def test_display_failure_still_stops_camera_and_preserves_error(self):
         self.script.DisplayPreview = self.preview_type
@@ -1120,7 +1203,7 @@ class Sc132gsTest(unittest.TestCase):
         operations = []
         self.frame.get_histogram.side_effect = lambda **kw: (
             operations.append("sample") or self.color_histogram())
-        self.frame.draw_rectangle.side_effect = lambda *a, **kw: operations.append("draw")
+        self.overlay.draw_rectangle.side_effect = lambda *a, **kw: operations.append("draw")
         result_file = mock_open()
         with patch.object(self.script, "open", result_file, create=True):
             self.run_main()
@@ -1128,6 +1211,9 @@ class Sc132gsTest(unittest.TestCase):
         self.assertEqual(self.frame.get_histogram.call_args_list,
                          [call(roi=(10, 20, 10, 10))] * 3)
         self.assertEqual(operations, ["sample", "draw"] * 3)
+        self.frame.draw_rectangle.assert_not_called()
+        self.frame.draw_cross.assert_not_called()
+        self.frame.draw_string_advanced.assert_not_called()
         result_file.assert_called_once_with("/sdcard/sample.json", "w")
         saved = json.loads("".join(c.args[0] for c in result_file().write.call_args_list))
         self.assertEqual(saved["roi"], [10, 20, 10, 10])

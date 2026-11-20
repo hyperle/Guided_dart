@@ -175,8 +175,9 @@ private:
     void start_recorder() noexcept {
         if (!args_.record_on)
             return;
-        if (camera_->frame_info().format != camera::PixelFormat::kY8) {
-            // Every recorder encoder consumes grayscale rows.
+        const auto format = camera_->frame_info().format;
+        if (format != camera::PixelFormat::kY8 && format != camera::PixelFormat::kRgb565) {
+            // Recorder encoders take luma or RGB565 (color H.264, luma still images).
             log_.line(logging::Tag::kRecord,
                       "level=ERROR module=recorder op=start result=unsupported_format format=%s action=disable_record\n",
                       format_text(camera_->frame_info().format));

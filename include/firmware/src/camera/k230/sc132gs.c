@@ -4,15 +4,21 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "camera/c_api/rgb.h"
 #include "mpi_sensor_api.h"
 
 /* SC132GS on the Dart adapter runs the vendor ISP. The sensor driver owns the
  * exposure/gain registers and their timing cache, so this backend goes through
- * its MPI calls rather than raw register writes. Board evidence (CanMV, same
- * kernel driver and ISP profile): the full 1080x1280 120 fps mode, offline ISP,
- * scaled to 480x640 by the channel without a crop window, sustained 119.8 fps.
- * A 1080-wide output with any further DDR load stalled the ISP and wedged
- * stop(), so outputs at the native width are rejected here.
+ * its MPI calls rather than raw register writes. The full 1080x1280 120 fps
+ * mode runs through the online ISP (isp.c); the channel scales the whole view
+ * to 480x640 by default, without a crop window.
+ * The default output is RGB565 packed from the ISP RGB888 channel exactly as
+ * CanMV's cvt_565 does, so the detector sees the frames it was tuned on; Y8
+ * (ISP luma) remains available for diagnostics.
+ * Any output up to the sensor size is accepted; 1080x1280 is native, with
+ * 1088-pixel DMA rows. Native RGB888 is DDR-bandwidth bound: with the old
+ * 1600 MT/s DDR and the offline ISP, CPU memory traffic made the ISP drop
+ * frames (and CanMV's ISP stalled); see isp.c for the online mode.
  */
 enum {
     SC132GS_SENSOR_WIDTH = 1080u,
@@ -42,15 +48,19 @@ static int sc132gs_configure(dart_camera_t* camera, const k_vicap_sensor_info* s
         config->output_width = SC132GS_DEFAULT_OUTPUT_WIDTH;
         config->output_height = SC132GS_DEFAULT_OUTPUT_HEIGHT;
     }
-    if (config->output_width >= sensor->width)
+    if (config->output_width > sensor->width || config->output_height > sensor->height)
         return DART_CAMERA_E_NOT_SUPPORTED;
+    if (config->output_format == DART_CAMERA_FORMAT_AUTO)
+        config->output_format = DART_CAMERA_FORMAT_RGB565;
     if (config->analog_gain_milli != 0u
         && (config->analog_gain_milli < SC132GS_MIN_GAIN_MILLI
             || config->analog_gain_milli > SC132GS_MAX_GAIN_MILLI)) {
         return DART_CAMERA_E_OUT_OF_RANGE;
     }
     const uint32_t mask = SC132GS_PITCH_ALIGNMENT - 1u;
-    camera->raw_stride = (config->output_width + mask) & ~mask;
+    const uint32_t pitch = (config->output_width + mask) & ~mask;
+    /* RGB888 rows are 3 bytes per pixel of pitch; YUV420SP luma rows are 1. */
+    camera->raw_stride = config->output_format == DART_CAMERA_FORMAT_RGB565 ? pitch * 3u : pitch;
     return DART_CAMERA_OK;
 }
 
@@ -122,12 +132,25 @@ static int sc132gs_set_analog_gain(dart_camera_t* camera, uint32_t gain_milli) {
     return rc == 0 ? DART_CAMERA_OK : sensor_fault(camera, rc);
 }
 
-static int sc132gs_convert_gray(
-    const dart_camera_t* camera, const uint8_t* luma, size_t luma_bytes,
-    uint8_t* gray, size_t gray_bytes) {
+static int sc132gs_convert(
+    const dart_camera_t* camera, const uint8_t* dma, size_t dma_bytes,
+    uint8_t* pixels, size_t pixel_bytes) {
     const uint32_t width = camera->config.output_width;
     const uint32_t height = camera->config.output_height;
     const uint32_t pitch = camera->raw_stride;
+    if (camera->config.output_format == DART_CAMERA_FORMAT_RGB565) {
+        if (((uintptr_t)pixels & 1u) != 0u
+            || dart_camera_rgb888_to_rgb565(
+                   dma, dma_bytes, width, height, pitch, (uint16_t*)(void*)pixels, pixel_bytes)
+                   != 0) {
+            return DART_CAMERA_E_FRAME_GEOMETRY_MISMATCH;
+        }
+        return DART_CAMERA_OK;
+    }
+    const uint8_t* luma = dma;
+    const size_t luma_bytes = dma_bytes;
+    uint8_t* gray = pixels;
+    const size_t gray_bytes = pixel_bytes;
     if (luma == NULL || gray == NULL || pitch < width
         || luma_bytes < (size_t)pitch * height || gray_bytes < (size_t)width * height) {
         return DART_CAMERA_E_FRAME_GEOMETRY_MISMATCH;
@@ -142,7 +165,7 @@ static int sc132gs_convert_gray(
 }
 
 const dart_camera_sensor_ops_t dart_camera_sc132gs_ops = {
-    .pipeline = DART_CAMERA_PIPELINE_ISP_YUV420,
+    .pipeline = DART_CAMERA_PIPELINE_ISP,
     .default_width = SC132GS_SENSOR_WIDTH,
     .default_height = SC132GS_SENSOR_HEIGHT,
     .default_fps = SC132GS_SENSOR_FPS,
@@ -151,5 +174,5 @@ const dart_camera_sensor_ops_t dart_camera_sc132gs_ops = {
     .exposure_range = sc132gs_exposure_range,
     .set_exposure_lines = sc132gs_set_exposure_lines,
     .set_analog_gain = sc132gs_set_analog_gain,
-    .convert_gray = sc132gs_convert_gray,
+    .convert = sc132gs_convert,
 };

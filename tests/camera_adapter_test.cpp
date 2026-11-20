@@ -19,7 +19,9 @@ struct CameraFake {
     bool held = false;
     std::uint32_t state = DART_CAMERA_STATE_EMPTY;
     dart_camera_config_t config{};
-    std::array<std::uint8_t, 320 * 240> pixels{};
+    std::array<std::uint8_t, 320 * 240 * 2> pixels{};
+    std::uint32_t caps_format = DART_CAMERA_FORMAT_Y8;
+    std::uint32_t frame_format = DART_CAMERA_FORMAT_Y8;
     std::uint64_t token = 0;
     int acquire_calls = 0;
     int release_calls = 0;
@@ -73,8 +75,10 @@ int dart_camera_acquire_frame(dart_camera_t* camera, std::uint32_t, dart_camera_
     fake.held = true;
     *frame = {};
     frame->data = fake.pixels.data();
-    frame->width = frame->stride = 320;
+    frame->width = 320;
+    frame->stride = fake.frame_format == DART_CAMERA_FORMAT_RGB565 ? 640 : 320;
     frame->height = 240;
+    frame->format = fake.frame_format;
     frame->token = ++fake.token;
     frame->owner = camera;
     return DART_CAMERA_OK;
@@ -127,6 +131,7 @@ int dart_camera_get_caps(const dart_camera_t*, dart_camera_caps_t* caps) {
     caps->output_width = 320;
     caps->output_height = 240;
     caps->exposure_mode = fake.config.exposure_mode;
+    caps->output_format = fake.caps_format;
     return DART_CAMERA_OK;
 }
 
@@ -167,6 +172,37 @@ void automatic_mode() {
     auto frame = created.value()->acquire(std::chrono::milliseconds{0});
     assert(frame && frame->status == camera::AcquireStatus::kFrame);
     assert(frame->lease.release());
+}
+
+void color_format() {
+    fake = {};
+    fake.caps_format = fake.frame_format = DART_CAMERA_FORMAT_RGB565;
+    camera::k230::Camera<4>::Config config{};
+    config.output_format = camera::k230::OutputFormat::kRgb565;
+    auto created = camera::k230::Camera<4>::create(config);
+    assert(created);
+    assert(fake.config.output_format == DART_CAMERA_FORMAT_RGB565);
+    const auto& info = created.value()->frame_info();
+    assert(info.format == camera::PixelFormat::kRgb565);
+    // 640x480 sensor to 320x240 output scales both axes alike.
+    assert(info.pixel_aspect == 1.0F);
+    assert(created.value()->start());
+    {
+        auto frame = created.value()->acquire(std::chrono::milliseconds{0});
+        assert(frame && frame->status == camera::AcquireStatus::kFrame);
+        const auto view = frame->lease.view();
+        assert(view.format == camera::PixelFormat::kRgb565 && view.stride == 640 && view.valid());
+        assert(frame->lease.release());
+    }
+    // A frame that disagrees with frame_info() is released and reported.
+    fake.frame_format = DART_CAMERA_FORMAT_Y8;
+    auto mismatched = created.value()->acquire(std::chrono::milliseconds{0});
+    assert(!mismatched && mismatched.error().code() == DART_CAMERA_E_FRAME_GEOMETRY_MISMATCH);
+    assert(!fake.held);
+    // Caps without a known format are refused at creation.
+    fake = {};
+    fake.caps_format = DART_CAMERA_FORMAT_AUTO;
+    assert(!camera::k230::Camera<4>::create());
 }
 
 void release_retry() {
@@ -268,6 +304,7 @@ void exposure_adjustment() {
 
 int main() {
     dart::tests::automatic_mode();
+    dart::tests::color_format();
     dart::tests::release_retry();
     dart::tests::exposure_adjustment();
     dart::tests::exposure_rollback(false);

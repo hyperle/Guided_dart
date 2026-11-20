@@ -36,7 +36,7 @@ function(_dart_camera_add_library target)
     target_include_directories(${target} PUBLIC "${_dart_include}" "${_dart_src}")
 endfunction()
 
-_dart_camera_add_library(dart_camera_core c_api/config.c c_api/lease.c c_api/raw10.c)
+_dart_camera_add_library(dart_camera_core c_api/config.c c_api/lease.c c_api/raw10.c c_api/rgb.c)
 target_compile_features(dart_camera_core PUBLIC c_std_11)
 
 # Editor support: clangd can only use sources that have a compile command, and a

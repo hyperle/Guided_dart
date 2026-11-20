@@ -25,14 +25,27 @@ ImageView::ImageView(QWidget* parent)
 void ImageView::set_frame(QImage image, Overlay overlay) {
     image_ = std::move(image);
     overlay_ = std::move(overlay);
+    message_.clear();
+    update();
+}
+
+void ImageView::set_message(QString message) {
+    message_ = std::move(message);
     update();
 }
 
 void ImageView::paintEvent(QPaintEvent*) {
     QPainter painter(this);
     painter.fillRect(rect(), Qt::black);
-    if (image_.isNull())
+    if (image_.isNull()) {
+        // An unavailable frame stays distinguishable from a black video frame.
+        if (message_.isEmpty())
+            return;
+        painter.setPen(Qt::white);
+        painter.drawText(
+            rect().adjusted(24, 24, -24, -24), Qt::AlignCenter | Qt::TextWordWrap, message_);
         return;
+    }
     const QRect target = image_rect();
     painter.drawImage(target, image_);
     const double sx = target.width() / static_cast<double>(image_.width());

@@ -19,6 +19,11 @@ target_link_libraries(camera_raw10_test PRIVATE dart_camera_core)
 target_compile_options(camera_raw10_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 add_test(NAME camera_raw10 COMMAND camera_raw10_test)
 
+add_executable(camera_rgb_test camera_rgb_test.c)
+target_link_libraries(camera_rgb_test PRIVATE dart_camera_core)
+target_compile_options(camera_rgb_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME camera_rgb COMMAND camera_rgb_test)
+
 if(DART_BUILD_TOOLS)
     add_executable(canmv_detector_bridge_test canmv_detector_bridge_test.cpp)
     target_link_libraries(canmv_detector_bridge_test PRIVATE dart_canmv_detector)
@@ -44,7 +49,7 @@ target_link_libraries(camera_adapter_test PRIVATE dart_camera_k230_adapter)
 target_link_libraries(binary_pipeline_test PRIVATE dart_camera_core)
 target_link_libraries(argument_parser_test PRIVATE dart_board_arguments)
 
-foreach(_test recorder_session recorder_binary recorder_component)
+foreach(_test recorder_session recorder_binary recorder_component recorder_color)
     add_executable(${_test}_test "${_test}_test.cpp")
     target_link_libraries(${_test}_test PRIVATE dart_recording)
     target_compile_options(${_test}_test PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
@@ -204,6 +209,14 @@ add_test(NAME sc132gs_color_scan
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_sc132gs_color_scan.py")
 add_test(NAME sc132gs_wb_calibrate
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_sc132gs_wb_calibrate.py")
+add_test(NAME sc132gs_wb_apply
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_sc132gs_wb_apply.py")
+add_test(NAME sc132gs_frame_dump
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_sc132gs_frame_dump.py")
+add_test(NAME usb_records_pull
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_usb_records_pull.py")
+add_test(NAME h264_to_png
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_h264_to_png.py")
 add_test(NAME rtos_scripts
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_rtos_scripts.py")
 add_test(NAME cpp_structure_rules

@@ -11,7 +11,8 @@ CAMERA_DIR="${REPO_ROOT}/include/firmware/src/camera"
     -I"${SDK_MPP}/include/ioctl" -I"${SDK_MPP}/userapps/api" \
     "${REPO_ROOT}/tests/camera_pool_test.c" \
     "${CAMERA_DIR}/c_api/config.c" "${CAMERA_DIR}/c_api/lease.c" \
-    "${CAMERA_DIR}/c_api/raw10.c" "${CAMERA_DIR}/k230/mcm.c" \
+    "${CAMERA_DIR}/c_api/raw10.c" "${CAMERA_DIR}/c_api/rgb.c" \
+    "${CAMERA_DIR}/k230/mcm.c" \
     "${CAMERA_DIR}/k230/media.c" "${CAMERA_DIR}/k230/frame.c" \
     "${CAMERA_DIR}/k230/lifecycle.c" "${CAMERA_DIR}/k230/exposure.c" \
     "${CAMERA_DIR}/k230/sensor.c" "${CAMERA_DIR}/k230/sc038hgs.c" \

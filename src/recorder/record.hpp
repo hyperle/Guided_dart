@@ -62,7 +62,8 @@ public:
         return Error::kNone;
     }
     bool valid_view(const camera::FrameView& view) const noexcept {
-        return view.format == camera::PixelFormat::kY8 && view.valid()
+        return (view.format == camera::PixelFormat::kY8 || view.format == camera::PixelFormat::kRgb565)
+            && view.valid()
             && view.width == config_.width && view.height == config_.height
             && view.received.count() >= 0;
     }

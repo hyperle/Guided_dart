@@ -9,10 +9,10 @@
 extern "C" {
 #endif
 
-#define DART_CAMERA_ABI_VERSION 7u
+#define DART_CAMERA_ABI_VERSION 8u
 #define DART_CAMERA_MAX_BUFFERS 10u
-/* Ceiling for config.max_outstanding_frames. A held lease keeps one grayscale
- * CPU slot busy. RAW DMA dumps are released before a lease is published.
+/* Ceiling for config.max_outstanding_frames. A held lease keeps one CPU pixel
+ * slot busy. DMA dumps are released before a lease is published.
  */
 #define DART_CAMERA_MAX_OUTSTANDING_FRAMES 10u
 
@@ -44,6 +44,18 @@ enum {
     DART_CAMERA_FRAME_SOURCE_PTS_UNVALIDATED = 1u,
 };
 
+/* Pixel layout of published frames. AUTO in a config selects the sensor's
+ * default; caps and frames always report Y8 or RGB565.
+ *  Y8:     one byte of luma per pixel.
+ *  RGB565: one little-endian 16-bit word per pixel, R in bits 15..11,
+ *          G in 10..5, B in 4..0 (CanMV/OpenMV layout).
+ */
+enum {
+    DART_CAMERA_FORMAT_AUTO = 0,
+    DART_CAMERA_FORMAT_Y8 = 1,
+    DART_CAMERA_FORMAT_RGB565 = 2,
+};
+
 typedef struct dart_camera_config {
     uint32_t abi_version;
     uint32_t struct_size;
@@ -65,6 +77,7 @@ typedef struct dart_camera_config {
     uint32_t mirror;                 /* 0: none, 1: horizontal, 2: vertical, 3: both. */
     uint32_t raw10_layout;           /* Explicit DDR packing; verify with sensor test pattern. */
     uint32_t analog_gain_milli;      /* Fixed mode: sensor analog gain x1000; 0 keeps init gain. */
+    uint32_t output_format;          /* DART_CAMERA_FORMAT_*; AUTO follows the sensor. */
 } dart_camera_config_t;
 
 typedef struct dart_camera_caps {
@@ -76,20 +89,22 @@ typedef struct dart_camera_caps {
     uint32_t output_width;
     uint32_t output_height;
     uint32_t exposure_mode;
+    uint32_t output_format;   /* DART_CAMERA_FORMAT_Y8 or _RGB565. */
 } dart_camera_caps_t;
 
 typedef struct dart_camera_frame {
     uint32_t abi_version;
     uint32_t struct_size;
-    /* Read-only linear grayscale Y8 (RAW10 >> 2, or the ISP luma plane), valid
-     * until successful release.
-     * Each lease owns a separate preallocated CPU buffer. RAW DMA memory is
-     * never modified. Every row is stride bytes; width bytes are pixels.
+    /* Read-only pixels in `format`, valid until successful release: Y8 is
+     * RAW10 >> 2 or the ISP luma plane, RGB565 is packed from the ISP RGB888
+     * channel. Each lease owns a separate preallocated CPU buffer; DMA memory
+     * is never modified. Every row is stride bytes.
      */
     const uint8_t* data;
     uint32_t width;
     uint32_t height;
     uint32_t stride;
+    uint32_t format;      /* DART_CAMERA_FORMAT_Y8 or _RGB565. */
     uint32_t flags;
     uint64_t source_pts;  /* Raw SDK value; timebase is unvalidated. */
     uint64_t received_us; /* CLOCK_MONOTONIC receipt time, not exposure time. */
@@ -129,7 +144,7 @@ int dart_camera_start(dart_camera_t* camera);
  */
 int dart_camera_acquire_frame(
     dart_camera_t* camera, uint32_t timeout_ms, dart_camera_frame_t* frame);
-/* Releases the grayscale CPU slot. A stale, doubled or foreign token is rejected
+/* Releases the CPU pixel slot. A stale, doubled or foreign token is rejected
  * and changes nothing. RAW dumps were released before acquisition returned.
  */
 int dart_camera_release_frame(dart_camera_t* camera, const dart_camera_frame_t* frame);

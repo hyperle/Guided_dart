@@ -33,8 +33,10 @@ int dart_camera_config_validate(const dart_camera_config_t* config) {
         || config->sensor_width > 3840u || config->sensor_height > 2160u
         || config->sensor_fps > UINT16_MAX
         || (!automatic_output
+            /* The ISP pads rows to its own DMA pitch, so the width only needs
+             * whole 4:2:0 chroma pairs; 8 admits SC132GS's native 1080. */
             && (config->output_width < 320u || config->output_width > 3840u
-                || config->output_width % 32u != 0u || config->output_height < 240u
+                || config->output_width % 8u != 0u || config->output_height < 240u
                 || config->output_height > 2160u || config->output_height % 2u != 0u))
         || (!automatic_mode && !automatic_output
             && (config->output_width > config->sensor_width
@@ -45,6 +47,7 @@ int dart_camera_config_validate(const dart_camera_config_t* config) {
         || config->max_outstanding_frames > DART_CAMERA_MAX_OUTSTANDING_FRAMES
         || config->max_outstanding_frames > config->channel_buffers
         || config->raw10_layout > DART_CAMERA_RAW10_PACKED_LSB
+        || config->output_format > DART_CAMERA_FORMAT_RGB565
         || config->exposure_mode > DART_CAMERA_EXPOSURE_AUTO
         || (config->exposure_mode == DART_CAMERA_EXPOSURE_AUTO
             && (config->initial_exposure_lines != 0u || config->analog_gain_milli != 0u))) {

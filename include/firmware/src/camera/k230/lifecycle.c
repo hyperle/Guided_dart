@@ -125,8 +125,8 @@ static int cleanup_init_resources(dart_camera_t* camera) {
         }
         camera->raw_pool_id = -1;
     }
-    free(camera->gray_frames);
-    camera->gray_frames = NULL;
+    free(camera->cpu_frames);
+    camera->cpu_frames = NULL;
 
     /* Keep the media attachment while any resource remains live. This prevents
      * another camera from taking ownership after a partial rollback.
@@ -270,13 +270,13 @@ int dart_camera_init(
         (void)cleanup_init_resources(camera);
         return DART_CAMERA_E_NOT_SUPPORTED;
     }
-    /* configure() resolves the default output geometry and the DMA row pitch. */
+    /* configure() resolves the default output geometry/format and the DMA row pitch. */
     rc = camera->sensor_ops->configure(camera, &sensor);
     if (rc == DART_CAMERA_OK)
         rc = dart_camera_config_validate(&camera->config);
     if (rc == DART_CAMERA_OK
         && (camera->config.output_width == 0u || camera->config.output_height == 0u
-            || camera->raw_stride == 0u))
+            || camera->config.output_format == DART_CAMERA_FORMAT_AUTO || camera->raw_stride == 0u))
         rc = DART_CAMERA_E_CONFIG_INVALID;
     if (rc != DART_CAMERA_OK) {
         (void)cleanup_init_resources(camera);
@@ -286,9 +286,9 @@ int dart_camera_init(
     /* Resource allocation uses the geometry and format accepted by the sensor. */
     config = &camera->config;
     camera->sensor_type = sensor.sensor_type;
-    camera->gray_frames = malloc(
-        (size_t)config->output_width * config->output_height * config->max_outstanding_frames);
-    if (camera->gray_frames == NULL) {
+    camera->cpu_frames = malloc((size_t)config->output_width * config->output_height
+                                * dart_camera_bytes_per_pixel(camera) * config->max_outstanding_frames);
+    if (camera->cpu_frames == NULL) {
         (void)cleanup_init_resources(camera);
         return DART_CAMERA_E_NO_MEMORY;
     }
@@ -296,8 +296,8 @@ int dart_camera_init(
     if (isp) {
         /* VICAP creates the ISP channel pool itself (a supplied pool id is
          * ignored on this SDK); start() adopts it from the first frame and maps
-         * the luma plane of each block. */
-        camera->output_pool.block_bytes = dart_camera_isp_luma_bytes(camera);
+         * the plane convert() reads from each block. */
+        camera->output_pool.block_bytes = dart_camera_isp_read_bytes(camera);
     } else {
         k_vb_pool_config pool = {0};
         pool.blk_size = raw_capture_block_bytes(sensor.width, sensor.height);
@@ -327,6 +327,7 @@ int dart_camera_init(
     camera->caps.output_width = config->output_width;
     camera->caps.output_height = config->output_height;
     camera->caps.exposure_mode = config->exposure_mode;
+    camera->caps.output_format = config->output_format;
     return DART_CAMERA_OK;
 }
 
@@ -344,7 +345,7 @@ static int initialize_mcm_pipeline(dart_camera_t* camera, const k_vicap_sensor_i
     dev.buffer_pool_id = camera->raw_pool_id;
     dev.pipe_ctrl.data = 0;
     dev.sensor_info = sensor;
-    /* Mirror is applied to the gray CPU buffer, without ISP geometry. */
+    /* Mirror is applied to the CPU luma buffer, without ISP geometry. */
     rc = kd_mpi_vicap_set_dev_attr(VICAP_DEV_ID_0, dev);
     if (rc != 0)
         return rc;
@@ -537,7 +538,7 @@ int dart_camera_destroy(dart_camera_t* camera) {
     }
     if (camera->state != DART_CAMERA_STATE_EMPTY || camera->media != NULL
         || camera->vicap_initialized || camera->stream_started || camera->sensor_powered
-        || camera->raw_pool_id >= 0 || camera->gray_frames != NULL
+        || camera->raw_pool_id >= 0 || camera->cpu_frames != NULL
         || dart_camera_held_frames(camera) > 0u || dart_frame_lease_active(&camera->leases) > 0u) {
         return DART_CAMERA_E_BUSY;
     }

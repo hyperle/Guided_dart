@@ -177,10 +177,12 @@ HAL 头文件和库只取 SDK `.config` 的 `CONFIG_BOARD_CONFIG_NAME` 对应输
 55.881 FPS，在 499,995,987 字节正常停录；目标场景曝光/阈值尚未标定，详见 [实板记录](runtime/APPLICATION.md#验证状态)。
 适配细节及板端验证步骤见 [相机说明](include/firmware/src/camera/README.md#sc038hgs--dart-v1)。
 
-SC132GS 固件（CSI0 四线）下，后端走 ISP：1080×1280@120 经 ISP 缩放为 480×640，
-输出亮度平面 Y8（`pixel_aspect` 1.125），`--exp` 按传感器行（约 6.17 µs/行）设置，
-`--gain X` 设置模拟增益。实板 60 FPS 录像只有 `--rec-format h264` 能达到（约 59 FPS），
-PGM/PNGS 受写盘和 CPU 压缩限制，见 [SC132GS 说明](include/firmware/src/camera/README.md#sc132gs--dart-v1-rt-smart)。
+SC132GS 固件（CSI0 四线）下，后端走在线（online）ISP，默认输出 RGB565 彩色：
+1080×1280@120 经 ISP 缩放为 480×640（`pixel_aspect` 1.125）；`--camera-size 1080x1280`
+输出原生画质，需要 DDR 2667 固件（kRTOSSDK 两分支的 U-Boot 配置）才能稳定 120 FPS。
+`--camera-format y8` 改为亮度灰度。`--exp` 按传感器行（约 6.17 µs/行）设置，
+`--gain X` 设置模拟增益。原生录 H.264 时视频宽 1088（编码器要求 16 对齐），并需
+`--rec-queue 8` 左右。细节与实测见 [SC132GS 说明](include/firmware/src/camera/README.md#sc132gs--dart-v1-rt-smart)。
 
 ## 4. 编译
 

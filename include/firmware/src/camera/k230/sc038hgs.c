@@ -30,7 +30,10 @@ static int sc038hgs_configure(dart_camera_t* camera, const k_vicap_sensor_info* 
         config->output_width = sensor->width;
         config->output_height = sensor->height;
     }
-    if (config->analog_gain_milli != 0u || sensor->data_type != VICAP_CSI_DATA_TYPE_RAW10
+    /* A monochrome sensor on the RAW path only produces luma. */
+    if (config->output_format == DART_CAMERA_FORMAT_AUTO)
+        config->output_format = DART_CAMERA_FORMAT_Y8;
+    if (config->output_format != DART_CAMERA_FORMAT_Y8 || config->analog_gain_milli != 0u || sensor->data_type != VICAP_CSI_DATA_TYPE_RAW10
         || sensor->width != 640u || sensor->height != 480u || config->output_width != sensor->width
         || config->output_height != sensor->height
         || config->exposure_mode != DART_CAMERA_EXPOSURE_FIXED
@@ -112,7 +115,7 @@ static int sc038hgs_set_exposure_lines(dart_camera_t* camera, uint32_t lines) {
     return DART_CAMERA_OK;
 }
 
-static int sc038hgs_convert_gray(
+static int sc038hgs_convert(
     const dart_camera_t* camera, const uint8_t* raw, size_t raw_bytes,
     uint8_t* gray, size_t gray_bytes) {
     return dart_camera_raw10_gray(
@@ -128,5 +131,5 @@ const dart_camera_sensor_ops_t dart_camera_sc038hgs_ops = {
     .exposure_range = sc038hgs_exposure_range,
     .set_exposure_lines = sc038hgs_set_exposure_lines,
     .set_analog_gain = NULL,
-    .convert_gray = sc038hgs_convert_gray,
+    .convert = sc038hgs_convert,
 };

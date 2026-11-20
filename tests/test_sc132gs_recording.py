@@ -1,8 +1,12 @@
-"""Bounded memory, H.264 recovery, storage and worker isolation checks; no board claims."""
+"""Bounded memory, H.264 still storage and worker isolation checks; no board claims.
+
+Every stored frame is one self-contained Annex B file (SPS + PPS + IDR), so the
+tests assert per-file independence instead of MP4 boxes: the fake VENC emits an
+all-intra access unit per frame, and P frames are injected only where the drop
+path is under test.
+"""
 
 import builtins
-import contextlib
-import io
 import json
 import os
 from pathlib import Path
@@ -24,16 +28,19 @@ IDR = b"\x00\x00\x01\x65\x88\x84"
 PFRAME = b"\x00\x00\x01\x41\x9a\x80"
 
 
-class VideoRecorderTest(unittest.TestCase):
+class StillRecorderTest(unittest.TestCase):
     run_main = capture_checks.Sc132gsTest.run_main
 
     def setUp(self):
         capture_checks.Sc132gsTest.setUp(self)
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
+        self.defaults = (self.script.RECORDING_FPS, self.script.RECORDING_BITRATE_KBPS,
+                         self.script.RECORDING_DIR)
         self.script.RECORDING_ENABLED = True
         self.script.RECORDING_DIR = str(Path(self.directory.name) / "videos")
         self.script.os.mkdir, self.script.os.stat = os.mkdir, os.stat
+        self.script.os.rename = os.rename
         self.script.os.ilistdir = self.ilistdir
         self.script.time.sleep_ms = Mock(side_effect=lambda ms: time.sleep(min(ms, 10) / 1000))
         self.modules["media.sensor"].Sensor.YUV420SP = 6
@@ -118,10 +125,8 @@ class VideoRecorderTest(unittest.TestCase):
         time.sleep(0.005)  # Let the real test writer run between fake camera frames.
         frame = capture_checks.Sc132gsTest.snapshot(self, **kwargs)
         pts = 10000000 + self.clock * 1000
-        if self.sensor.snapshot.call_count == 1:
-            self.queue.append([(0, SPS, pts), (0, PPS, pts), (1, IDR, pts)])
-        else:
-            self.queue.append([(2, PFRAME, pts)])
+        # All-intra stream: every frame is a self-contained still.
+        self.queue.append([(0, SPS, pts), (0, PPS, pts), (1, IDR, pts)])
         return frame
 
     def get_stream(self, stream, timeout):
@@ -157,8 +162,11 @@ class VideoRecorderTest(unittest.TestCase):
         self.link.destroy.assert_called_once()
         self.assertFalse(self.addresses)
 
-    def videos(self):
-        return sorted(Path(self.script.RECORDING_DIR).glob("sc132gs_*.mp4"))
+    def run_dirs(self):
+        return sorted(Path(self.script.RECORDING_DIR).glob("sc132gs_*"))
+
+    def stills(self):
+        return sorted(Path(self.script.RECORDING_DIR).glob("sc132gs_*/frame_*.h264"))
 
     def recorder(self):
         recorder = self.script.VideoRecorder()
@@ -174,29 +182,66 @@ class VideoRecorderTest(unittest.TestCase):
         slot.size, slot.header_size, slot.pts, slot.key = len(data), len(header), pts, key
         return slot
 
-    def test_records_with_preview_and_preserves_channel_zero(self):
+    # ---------------- end to end ----------------
+    def test_each_frame_becomes_one_self_contained_still(self):
         self.run_main()
         self.assertEqual(self.sensor.set_framesize.call_args_list, [
             call(width=640, height=480, crop=True),
             call(width=640, height=480, chn=1, alignment=12, crop=True)])
         self.assertEqual(self.sensor.set_pixformat.call_args_list, [call(2), call(6, chn=1)])
-        self.attr_factory.assert_called_once_with(10, 20, 640, 480, bit_rate=4000,
-                                                  gopLen=30, src_frame_rate=240, dst_frame_rate=30)
-        video = self.videos()[0].read_bytes()
-        self.assertEqual(video.count(b"moof"), 4)
-        self.assertIn(b"avcC", video)
-        self.assertIn(b"\x65\x88\x84", video)
-        self.assertNotIn(b"\xee\xee\xee", video)
-        self.assertIn("video_frames=4", self.output)
+        self.attr_factory.assert_called_once_with(10, 20, 640, 480, bit_rate=8000,
+                                                  gopLen=1, src_frame_rate=240, dst_frame_rate=10)
+        stills = self.stills()
+        self.assertEqual(len(stills), 4)
+        self.assertEqual(stills[0].parent.name, "sc132gs_0001")
+        self.assertEqual([path.name for path in stills],
+                         ["frame_000000.h264", "frame_000001.h264",
+                          "frame_000002.h264", "frame_000003.h264"])
+        for path in stills:
+            data = path.read_bytes()
+            self.assertTrue(data.startswith(SPS), path.name)
+            self.assertIn(b"\x00\x00\x01\x65", data)
+            self.assertNotIn(b"\xee\xee\xee", data)
+        self.assertIn("stills=4", self.output)
+        self.assertIn("one self-contained SPS/PPS/IDR file per frame", self.output)
+        summary = json.loads((stills[0].parent / "summary.json").read_text())
+        self.assertEqual((summary["finished"], summary["stills"]), (True, 4))
+        self.assertGreater(summary["bytes"], 0)
         self.assert_released()
         events = [entry[0] for entry in self.order.mock_calls]
         self.assertLess(events.index("encoder.Start"), events.index("sensor.run"))
         self.assertLess(events.index("sensor.stop"), events.index("link.destroy"))
         self.assertLess(events.index("encoder.Destroy"), events.index("display_close"))
 
-    def test_all_filesystem_operations_and_flush_run_on_writer_thread(self):
+    def test_each_still_carries_its_own_sps_and_pps(self):
         self.run_main()
-        self.assertEqual({name for name, _ in self.file_calls}, {"scan", "open", "write", "flush", "close"})
+        for path in self.stills():
+            data = path.read_bytes()
+            self.assertGreaterEqual(data.count(b"\x00\x00\x00\x01\x67"), 1, path.name)
+            self.assertGreaterEqual(data.count(b"\x00\x00\x01\x68"), 1, path.name)
+
+    def test_isp_preview_and_recording_bind_separate_yuv_channels(self):
+        self.script.DisplayPreview = self.preview_type
+        self.sensor.bind_info.side_effect = lambda chn: {
+            "src": (7, 0, chn), "rect": (0, 0, 640, 480), "pix_format": 6}
+        self.run_main()
+        self.assertEqual(self.sensor.set_framesize.call_args_list, [
+            call(width=640, height=480, crop=True),
+            call(width=640, height=480, chn=1, alignment=12, crop=True),
+            call(width=640, height=480, chn=2, alignment=12, crop=True)])
+        self.assertEqual(self.sensor.set_pixformat.call_args_list,
+                         [call(2), call(6, chn=1), call(6, chn=2)])
+        self.assertEqual(self.display.bind_layer.call_args.kwargs["src"], (7, 0, 2))
+        self.modules["media.media"].MediaManager.link.assert_called_once_with(
+            (7, 0, 1), (8, 0, 2))
+        self.assertEqual(self.display.show_image.call_args_list,
+                         [call(self.overlay, layer=3)] * 5)
+        self.assert_released()
+
+    def test_all_filesystem_operations_run_on_writer_thread(self):
+        self.run_main()
+        self.assertEqual({name for name, _ in self.file_calls},
+                         {"scan", "open", "write", "flush", "close"})
         self.assertTrue(all(ident != threading.get_ident() for _, ident in self.file_calls))
         self.assertEqual(len({ident for _, ident in self.file_calls}), 1)
 
@@ -209,22 +254,24 @@ class VideoRecorderTest(unittest.TestCase):
             self.run_main()
         self.assertEqual(detector.process.call_count, 4)
         self.assertEqual(sampler.process.call_count, 4)
-        self.assertIn("video_frames=4", self.output)
+        self.assertIn("stills=4", self.output)
 
     def test_records_without_preview(self):
         self.script.PREVIEW_ENABLED = False
         self.run_main()
         self.preview_factory.assert_not_called()
-        self.assertEqual(self.videos()[0].read_bytes().count(b"moof"), 4)
+        self.assertEqual(len(self.stills()), 4)
 
     def test_native_preview_keeps_recording_at_aligned_480x640(self):
         capture_checks.Sc132gsTest.configure_full_mode(self, native=True)
         self.sensor.snapshot.side_effect = self.snapshot
         self.run_main()
         self.sensor.set_framesize.assert_has_calls([
-            call(width=1080, height=1280), call(width=480, height=640, chn=1, alignment=12, crop=False)])
-        self.attr_factory.assert_called_once_with(10, 20, 480, 640, bit_rate=4000,
-                                                  gopLen=30, src_frame_rate=120, dst_frame_rate=30)
+            call(width=1080, height=1280),
+            call(width=480, height=640, chn=1, alignment=12, crop=False)])
+        self.attr_factory.assert_called_once_with(10, 20, 480, 640, bit_rate=8000,
+                                                  gopLen=1, src_frame_rate=120,
+                                                  dst_frame_rate=10)
 
     def test_disabled_recording_creates_no_encoder_or_directory(self):
         self.script.RECORDING_ENABLED = False
@@ -232,15 +279,19 @@ class VideoRecorderTest(unittest.TestCase):
         self.encoder_factory.assert_not_called()
         self.assertFalse(Path(self.script.RECORDING_DIR).exists())
 
-    def test_existing_recording_is_not_overwritten(self):
-        directory = Path(self.script.RECORDING_DIR)
-        directory.mkdir()
-        old = directory / "sc132gs_0001.mp4"
+    def test_existing_runs_are_not_overwritten(self):
+        run = Path(self.script.RECORDING_DIR) / "sc132gs_0001"
+        run.mkdir(parents=True)
+        old = run / "frame_000000.h264"
         old.write_bytes(b"previous")
         self.run_main()
         self.assertEqual(old.read_bytes(), b"previous")
-        self.assertEqual([path.name for path in self.videos()], ["sc132gs_0001.mp4", "sc132gs_0002.mp4"])
+        self.assertEqual([path.name for path in self.run_dirs()],
+                         ["sc132gs_0001", "sc132gs_0002"])
+        self.assertTrue((Path(self.script.RECORDING_DIR) / "sc132gs_0002"
+                         / "frame_000000.h264").exists())
 
+    # ---------------- queue ----------------
     def test_ring_retains_the_inflight_slot_and_never_grows(self):
         queue = self.script.RecordingQueue(2, 1024)
         identities = [id(slot.data) for slot in queue.slots]
@@ -255,9 +306,8 @@ class VideoRecorderTest(unittest.TestCase):
         self.assertIs(queue.reserve(), first)
         self.assertEqual(queue.peak, 2)
 
-    def test_full_queue_drops_new_frames_and_waits_for_new_idr(self):
+    def test_full_queue_drops_new_stills_and_requests_one_idr(self):
         self.script.RECORDING_QUEUE_FRAMES = 1
-        # Keep the consumer inside its first disk write while the producer fills.
         self.block_write = True
         self.io_release.clear()
         with patch.dict("sys.modules", self.modules):
@@ -267,35 +317,53 @@ class VideoRecorderTest(unittest.TestCase):
             self.assertTrue(self.io_started.wait(1))
             identities = [id(slot.data) for slot in recorder.queue.slots]
             for index in range(100):
-                self.queue.append([(2, PFRAME, 200 + index)])
+                self.queue.append([(0, SPS + PPS, 200 + index), (1, IDR, 200 + index)])
                 recorder.poll()
             self.assertEqual(recorder.enqueued, 1)
             self.assertEqual(recorder.dropped, 100)
             self.assertEqual(recorder.queue.peak, 1)
-            self.encoder.RequestIDR.assert_called_once()
+            # Dropped keyframes already are IDRs, so no IDR request is needed.
+            self.encoder.RequestIDR.assert_not_called()
             self.assertFalse(self.addresses)
             self.io_release.set()
             deadline = time.monotonic() + 1
             while recorder.queue.consumed == 0 and time.monotonic() < deadline:
                 time.sleep(0.001)
-            self.queue = [[(2, PFRAME, 400)], [(1, IDR, 500)]]
+            self.queue = [[(0, SPS + PPS, 400), (1, IDR, 400)]]
             recorder.poll()
             self.assertEqual(recorder.enqueued, 2)
-            self.assertEqual(recorder.dropped, 101)
             self.assertEqual([id(slot.data) for slot in recorder.queue.slots], identities)
             recorder.close()
             self.assertEqual(recorder.frames, 2)
+
+    def test_non_keyframe_is_dropped_without_becoming_a_still(self):
+        with patch.dict("sys.modules", self.modules):
+            recorder = self.recorder()
+            recorder.headers[:len(SPS + PPS)] = SPS + PPS
+            recorder.header_size = len(SPS + PPS)
+            self.queue = [[(2, PFRAME, 100)]]
+            recorder.poll()
+            self.assertEqual((recorder.enqueued, recorder.dropped, recorder.frames), (0, 1, 0))
+            self.encoder.RequestIDR.assert_called_once()
+            self.queue = [[(0, SPS + PPS, 200), (1, IDR, 200)]]
+            recorder.poll()
+            self.assertEqual(recorder.enqueued, 1)
+            self.encoder.RequestIDR.assert_called_once()
+            recorder.close()
+            self.assertEqual(recorder.frames, 1)
 
     def test_oversized_frame_is_dropped_before_dereferencing_or_copying_it(self):
         with patch.dict("sys.modules", self.modules):
             recorder = self.recorder()
             recorder.headers[:len(SPS + PPS)] = SPS + PPS
             recorder.header_size = len(SPS + PPS)
-            recorder.stream = SimpleNamespace(pack_cnt=1, stream_type=[1], data=[999],
-                                               data_size=[self.script.RECORDING_FRAME_BYTES + 1], pts=[100])
+            recorder.stream = SimpleNamespace(
+                pack_cnt=1, stream_type=[1], data=[999],
+                data_size=[self.script.RECORDING_FRAME_BYTES + 1], pts=[100])
             recorder.copy_stream()
             self.assertEqual((recorder.oversized, recorder.dropped, recorder.enqueued), (1, 1, 0))
-            self.encoder.RequestIDR.assert_called_once()
+            # An oversized keyframe cannot be fixed by an IDR request.
+            self.encoder.RequestIDR.assert_not_called()
             recorder.close()
 
     def test_poll_drains_a_bounded_number_of_native_streams(self):
@@ -305,16 +373,24 @@ class VideoRecorderTest(unittest.TestCase):
             self.queue.extend([[(2, PFRAME, 100 + i)] for i in range(1, 40)])
             recorder.poll()
             self.assertEqual(len(self.queue), 40 - recorder.MAX_STREAMS_PER_POLL)
+            self.assertEqual(recorder.dropped, recorder.MAX_STREAMS_PER_POLL - 1)
             self.assertFalse(self.addresses)
             recorder.close()
 
+    # ---------------- storage ----------------
     def test_storage_default_is_exactly_two_decimal_gigabytes(self):
         self.assertEqual(self.script.RecordingWriter.STORAGE_LIMIT_BYTES, 2000000000)
+
+    def test_default_still_rate_bitrate_and_directory(self):
+        stills_per_second, bitrate_kbps, directory = self.defaults
+        self.assertEqual(stills_per_second, 10)
+        self.assertEqual(bitrate_kbps, 8000)
+        self.assertTrue(directory.startswith("/data/"))
 
     def test_full_directory_stops_recording_and_keeps_preview_running(self):
         directory = Path(self.script.RECORDING_DIR)
         directory.mkdir()
-        old = directory / "older.mp4"
+        old = directory / "older.h264"
         with old.open("wb") as file:
             file.truncate(2000000000)  # Sparse file: no 2 GB host allocation.
         self.run_main()
@@ -324,51 +400,76 @@ class VideoRecorderTest(unittest.TestCase):
         self.assertIn("2 GB directory limit reached", self.output)
         self.assertIn("[PASS] capture:", self.output)
 
-    def test_limit_includes_mp4_overhead_and_all_existing_files(self):
-        reference = io.BytesIO()
-        queue = self.script.RecordingQueue(3, 1024)
-        first = self.load_slot(queue.reserve())
-        muxer = self.script.FragmentedMp4(reference, 640, 480, 30, 100000)
-        muxer.write(first)
-        self.load_slot(first, pts=1033333, key=False)
-        muxer.write(first)
-        two_frame_size = muxer.bytes
+    def test_limit_counts_run_directories_and_stray_files(self):
         directory = Path(self.script.RECORDING_DIR)
-        directory.mkdir()
-        old = directory / "unrelated.data"
-        old.write_bytes(b"a" * 73)
+        existing = directory / "sc132gs_0001"
+        existing.mkdir(parents=True)
+        (existing / "frame_000000.h264").write_bytes(b"a" * 73)
+        (directory / "unrelated.data").write_bytes(b"b" * 11)
+        queue = self.script.RecordingQueue(3, 1024)
+        still_size = len(SPS + PPS + IDR)
         for index in range(3):
-            self.load_slot(queue.reserve(), pts=1000000 + index * 33333, key=index == 0)
+            self.load_slot(queue.reserve(), pts=1000000 + index * 100000)
             queue.publish()
-        writer = self.script.RecordingWriter(queue, 640, 480, 30)
-        writer.STORAGE_LIMIT_BYTES = two_frame_size + 73
+        writer = self.script.RecordingWriter(queue)
+        # 73 + 11 existing bytes leave room for exactly two stills.
+        writer.STORAGE_LIMIT_BYTES = 84 + 2 * still_size
         writer.stop = True
         writer.run()
         self.assertTrue(writer.limit_reached)
         self.assertEqual(writer.frames, 2)
-        self.assertEqual(writer.bytes, two_frame_size)
-        self.assertEqual(sum(path.stat().st_size for path in directory.iterdir()), two_frame_size + 73)
-        self.assertEqual(old.read_bytes(), b"a" * 73)
+        self.assertEqual(writer.bytes, 2 * still_size)
+        self.assertEqual(writer.path, str(directory / "sc132gs_0002"))
+        self.assertEqual(sorted(path.name for path in (directory / "sc132gs_0002").iterdir()),
+                         ["frame_000000.h264", "frame_000001.h264", "summary.json"])
+        self.assertEqual((directory / "unrelated.data").read_bytes(), b"b" * 11)
+        self.assertEqual(len(list(existing.iterdir())), 1)
 
-    def test_budget_smaller_than_first_fragment_writes_zero_bytes(self):
+    def test_budget_smaller_than_one_still_writes_nothing(self):
         queue = self.script.RecordingQueue(1, 1024)
-        self.load_slot(queue.reserve())
+        slot = queue.reserve()
+        slot.view[:256] = b"\x5a" * 256
+        slot.size, slot.header_size, slot.key = 256, 256, True
         queue.publish()
-        writer = self.script.RecordingWriter(queue, 640, 480, 30)
+        writer = self.script.RecordingWriter(queue)
         writer.STORAGE_LIMIT_BYTES = 128
         writer.stop = True
         writer.run()
         self.assertTrue(writer.limit_reached)
-        self.assertEqual(Path(writer.path).stat().st_size, 0)
+        self.assertEqual(writer.frames, 0)
+        run = Path(self.script.RECORDING_DIR) / "sc132gs_0001"
+        self.assertEqual([path.name for path in run.iterdir()], ["summary.json"])
+        summary = json.loads((run / "summary.json").read_text())
+        self.assertEqual((summary["stills"], summary["limit_reached"]), (0, True))
 
-    def test_short_writes_do_not_break_fragment_or_capacity_accounting(self):
-        output = bytearray()
-        file = SimpleNamespace(write=lambda view: output.extend(view[:3]) or min(3, len(view)))
-        muxer = self.script.FragmentedMp4(file, 640, 480, 30, 10000)
-        slot = self.load_slot(self.script.RecordingSlot(1024))
-        muxer.write(slot)
-        self.assertEqual(muxer.bytes, len(output))
-        self.assertEqual(output.count(b"moof"), 1)
+    def test_unexpected_subdirectory_is_rejected(self):
+        directory = Path(self.script.RECORDING_DIR)
+        (directory / "other").mkdir(parents=True)
+        writer = self.script.RecordingWriter(self.script.RecordingQueue(1, 1024))
+        writer.stop = True
+        writer.run()
+        self.assertIsNone(writer.path)
+        self.assertIn("Unexpected subdirectory", writer.error)
+
+    def test_still_is_renamed_into_place_from_a_part_file(self):
+        renames = []
+        original = self.script.os.rename
+
+        def recording_rename(source, target):
+            renames.append((Path(source).name, Path(target).name))
+            original(source, target)
+
+        self.script.os.rename = recording_rename
+        self.run_main()
+        self.assertIn(("frame_000000.h264.part", "frame_000000.h264"), renames)
+        self.assertEqual(list(Path(self.script.RECORDING_DIR).rglob("*.part")), [])
+
+    def test_rename_failure_surfaces_as_a_recording_error(self):
+        self.script.os.rename = Mock(side_effect=OSError("rename failed"))
+        with self.assertRaisesRegex(self.script.RecordingError, "rename failed"):
+            self.run_main()
+        self.assert_released()
+        self.assertNotIn("[PASS] capture:", self.output)
 
     def test_disk_failure_releases_native_stream_and_cleans_resources(self):
         self.script.open = Mock(side_effect=OSError("SD full"))
@@ -396,6 +497,7 @@ class VideoRecorderTest(unittest.TestCase):
         self.preview_factory.assert_not_called()
         self.assertFalse(self.file_calls)
 
+    # ---------------- worker isolation ----------------
     def test_flush_stall_does_not_hold_main_or_reuse_writer_buffers(self):
         self.script.RECORDING_STOP_TIMEOUT_MS = 30
         self.block_flush = True
@@ -439,9 +541,10 @@ class VideoRecorderTest(unittest.TestCase):
         self.sensor.snapshot.side_effect = interrupt
         self.run_main()
         self.assertIn("[STOP] IDE interrupted", self.output)
-        self.assertIn("video_frames=2", self.output)
+        self.assertIn("stills=2", self.output)
         self.assert_released()
 
+    # ---------------- configuration ----------------
     def test_invalid_recording_config_fails_before_camera_use(self):
         for name, value in (("RECORDING_ENABLED", 1), ("RECORDING_FPS", 0),
                             ("RECORDING_FPS", True), ("RECORDING_FPS", 61),
@@ -461,47 +564,56 @@ class VideoRecorderTest(unittest.TestCase):
         self.board.camera_sensor.assert_not_called()
         self.encoder_factory.assert_not_called()
 
+    # ---------------- real H.264 ----------------
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg tools required")
-    def test_real_h264_fragments_decode_and_preserve_capture_timestamps(self):
+    def test_real_all_intra_frames_decode_independently(self):
         raw = Path(self.directory.name) / "source.h264"
-        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30",
-                        "-frames:v", "5", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
-                        "-x264-params", "aud=1:keyint=2:scenecut=0", "-f", "h264", str(raw)], check=True)
-        data = bytearray(raw.read_bytes())
-        nals = list(self.script.h264_nals(data, len(data)))
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi",
+                        "-i", "testsrc2=size=320x240:rate=10", "-frames:v", "3",
+                        "-c:v", "libx264", "-preset", "ultrafast",
+                        "-x264-params", "aud=1:keyint=1:scenecut=0:repeat-headers=1",
+                        "-f", "h264", str(raw)], check=True)
+        data = raw.read_bytes()
+        starts, index = [], 0
+        while True:
+            found = data.find(b"\x00\x00\x01", index)
+            if found < 0:
+                break
+            starts.append(found)
+            index = found + 3
         units, current = [], []
-        for begin, end in nals:
-            nal = bytes(data[begin:end])
-            if nal[0] & 31 == 9 and current:
-                units.append(current)
+        for position, following in zip(starts, starts[1:] + [len(data)]):
+            nal = data[position:following]
+            if nal[3] & 31 == 9 and current:
+                units.append(b"".join(current))
                 current = []
             current.append(nal)
         if current:
-            units.append(current)
-        output = Path(self.directory.name) / "playback.mp4"
-        slot = self.script.RecordingSlot(256 * 1024)
-        timestamps = [0, 33333, 100000, 133333, 233333]  # Includes dropped-frame gaps.
-        with output.open("wb") as file:
-            muxer = self.script.FragmentedMp4(file, 320, 240, 30, 1000000)
-            headers = b""
-            for pts, unit in zip(timestamps, units):
-                key = any(nal[0] & 31 == 5 for nal in unit)
-                new_headers = b"".join(b"\x00\x00\x01" + nal for nal in unit if nal[0] & 31 in (7, 8))
-                if new_headers:
-                    headers = new_headers
-                payload = b"".join(b"\x00\x00\x01" + nal for nal in unit if nal[0] & 31 not in (7, 8))
-                header = headers if key else b""
-                slot.view[:len(header + payload)] = header + payload
-                slot.size, slot.header_size, slot.pts, slot.key = len(header + payload), len(header), pts, key
-                self.assertTrue(muxer.write(slot))
-        result = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v", "-show_streams",
-                                 "-show_packets", "-of", "json", str(output)], capture_output=True, check=True)
-        parsed = json.loads(result.stdout)
-        self.assertEqual((parsed["streams"][0]["width"], parsed["streams"][0]["height"]), (320, 240))
-        self.assertEqual([round(float(packet["pts_time"]) * 1000000) for packet in parsed["packets"]], timestamps)
-        decoded = subprocess.run(["ffmpeg", "-v", "error", "-i", str(output), "-f", "null", "-"],
-                                 capture_output=True, check=True)
-        self.assertFalse(decoded.stderr)
+            units.append(b"".join(current))
+        self.assertEqual(len(units), 3)
+
+        output = Path(self.directory.name) / "stills"
+        output.mkdir()
+        writer = self.script.RecordingWriter(self.script.RecordingQueue(1, 256 * 1024))
+        writer.path = str(output)
+        for unit in units:
+            slot = self.script.RecordingSlot(256 * 1024)
+            slot.view[:len(unit)] = unit
+            slot.size, slot.header_size, slot.key = len(unit), len(unit), True
+            self.assertTrue(writer.write_still(slot))
+        self.assertEqual(writer.frames, 3)
+        written = sorted(output.glob("frame_*.h264"))
+        self.assertEqual(len(written), 3)
+        for path in written:
+            probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v",
+                                    "-show_entries", "stream=codec_name,width,height",
+                                    "-of", "csv=p=0", str(path)],
+                                   capture_output=True, check=True)
+            self.assertEqual(probe.stdout.decode().strip(), "h264,320,240", path.name)
+            decoded = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path),
+                                      "-frames:v", "1", "-f", "null", "-"],
+                                     capture_output=True, check=True)
+            self.assertFalse(decoded.stderr, path.name)
 
 
 if __name__ == "__main__":

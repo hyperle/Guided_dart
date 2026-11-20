@@ -26,6 +26,9 @@
 
 namespace dart::camera::k230 {
 enum class ExposureMode : std::uint32_t { kFixed = 0, kAuto = 1 };
+// Requested frame format; kAuto takes the sensor default (SC132GS: RGB565,
+// SC038HGS: Y8). frame_info().format reports what the backend delivers.
+enum class OutputFormat : std::uint32_t { kAuto = 0, kY8 = 1, kRgb565 = 2 };
 enum class Raw10Layout : std::uint32_t {
     kLe16Lsb = 0,
     kLe16Msb = 1,
@@ -41,6 +44,11 @@ public:
         ExposureMode exposure_mode = ExposureMode::kFixed;
         std::uint32_t initial_exposure_lines = 0; // Keep initialized sensor exposure.
         std::uint32_t analog_gain_milli = 0;      // Gain x1000; 0 keeps the sensor's.
+        OutputFormat output_format = OutputFormat::kAuto;
+        // Output geometry; both zero take the sensor default (SC132GS: 480x640
+        // scaled from the full view). The sensor's own size is the native output.
+        std::uint32_t output_width = 0;
+        std::uint32_t output_height = 0;
         Raw10Layout raw10_layout = Raw10Layout::kPackedLsb;
     };
 
@@ -129,6 +137,9 @@ private:
         result.exposure_mode = static_cast<std::uint32_t>(config.exposure_mode);
         result.raw10_layout = static_cast<std::uint32_t>(config.raw10_layout);
         result.analog_gain_milli = config.analog_gain_milli;
+        result.output_format = static_cast<std::uint32_t>(config.output_format);
+        result.output_width = config.output_width;
+        result.output_height = config.output_height;
         /* start() applies exposure through the same path as later adjustments. */
         result.initial_exposure_lines = 0;
         return result;
@@ -158,6 +169,9 @@ static_assert(static_cast<std::uint32_t>(State::kStarted) == DART_CAMERA_STATE_S
 static_assert(static_cast<std::uint32_t>(State::kFaulted) == DART_CAMERA_STATE_FAULTED);
 static_assert(static_cast<std::uint32_t>(ExposureMode::kFixed) == DART_CAMERA_EXPOSURE_FIXED);
 static_assert(static_cast<std::uint32_t>(ExposureMode::kAuto) == DART_CAMERA_EXPOSURE_AUTO);
+static_assert(static_cast<std::uint32_t>(OutputFormat::kAuto) == DART_CAMERA_FORMAT_AUTO);
+static_assert(static_cast<std::uint32_t>(OutputFormat::kY8) == DART_CAMERA_FORMAT_Y8);
+static_assert(static_cast<std::uint32_t>(OutputFormat::kRgb565) == DART_CAMERA_FORMAT_RGB565);
 static_assert(static_cast<std::uint32_t>(Raw10Layout::kLe16Lsb) == DART_CAMERA_RAW10_LE16_LSB);
 static_assert(static_cast<std::uint32_t>(Raw10Layout::kLe16Msb) == DART_CAMERA_RAW10_LE16_MSB);
 static_assert(static_cast<std::uint32_t>(Raw10Layout::kMipi) == DART_CAMERA_RAW10_MIPI);
@@ -244,11 +258,18 @@ std::expected<void, CameraError> Camera<kCapacity>::refresh_caps() noexcept {
         return failure<void>(
             DART_CAMERA_E_FRAME_GEOMETRY_MISMATCH, context_for(Operation::kGetCaps));
     }
+    if (value.output_format != DART_CAMERA_FORMAT_Y8
+        && value.output_format != DART_CAMERA_FORMAT_RGB565) {
+        auto context = context_for(Operation::kGetCaps);
+        context.observed = value.output_format;
+        return failure<void>(DART_CAMERA_E_FRAME_GEOMETRY_MISMATCH, context);
+    }
     frame_info_.width = value.output_width;
     frame_info_.height = value.output_height;
-    // The C data plane delivers Y8: RAW10 at native geometry, or ISP luma that
-    // may be scaled differently along each axis from the sensor's square pixels.
-    frame_info_.format = PixelFormat::kY8;
+    // Y8 is RAW10 at native geometry or ISP luma; RGB565 comes from the ISP.
+    // ISP output may be scaled differently along each axis from square pixels.
+    frame_info_.format = value.output_format == DART_CAMERA_FORMAT_RGB565 ? PixelFormat::kRgb565
+                                                                          : PixelFormat::kY8;
     frame_info_.pixel_aspect = 1.0F;
     if (value.sensor_width != 0U && value.sensor_height != 0U) {
         frame_info_.pixel_aspect =
@@ -412,6 +433,18 @@ std::expected<AcquireResult, CameraError>
     if (bytes > std::numeric_limits<std::size_t>::max()) {
         (void)dart_camera_release_frame(camera_, &frame);
         return failure<AcquireResult>(DART_CAMERA_E_OUT_OF_RANGE, context_for(Operation::kAcquire));
+    }
+    // Every frame must match the format, geometry and dense rows published by
+    // frame_info(); consumers never re-check the backend's layout.
+    const auto expected_format = frame_info_.format == PixelFormat::kRgb565
+        ? DART_CAMERA_FORMAT_RGB565 : DART_CAMERA_FORMAT_Y8;
+    if (frame.format != expected_format || frame.width != frame_info_.width
+        || frame.height != frame_info_.height
+        || frame.stride != frame.width * bytes_per_pixel(frame_info_.format)) {
+        (void)dart_camera_release_frame(camera_, &frame);
+        auto context = context_for(Operation::kAcquire);
+        context.observed = frame.format;
+        return failure<AcquireResult>(DART_CAMERA_E_FRAME_GEOMETRY_MISMATCH, context);
     }
     fill_slot(slot, frame);
     return AcquireResult{AcquireStatus::kFrame, FrameLeaseAccess::make(slot)};

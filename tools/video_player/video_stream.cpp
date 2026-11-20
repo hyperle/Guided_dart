@@ -198,6 +198,44 @@ bool VideoStream::append(
     return true;
 }
 
+namespace {
+
+// sws_getCoefficients() takes an SWS_CS_* selector, not an AVColorSpace value.
+// Only 1, 4, 5 and 7 coincide, so tagged BT.2020 / YCgCo streams would otherwise
+// be converted with the SD table; untagged streams keep SWS_CS_DEFAULT (BT.601),
+// which is what this player has always shown.
+int sws_coefficients(const AVFrame& picture) {
+    switch (picture.colorspace) {
+    case AVCOL_SPC_BT709:
+        return SWS_CS_ITU709;
+    case AVCOL_SPC_FCC:
+        return SWS_CS_FCC;
+    case AVCOL_SPC_BT470BG:
+    case AVCOL_SPC_SMPTE170M:
+        return SWS_CS_ITU601;
+    case AVCOL_SPC_SMPTE240M:
+        return SWS_CS_SMPTE240M;
+    case AVCOL_SPC_BT2020_NCL:
+    case AVCOL_SPC_BT2020_CL:
+#ifdef SWS_CS_BT2020
+        return SWS_CS_BT2020;
+#else
+        return SWS_CS_ITU709;
+#endif
+    default:
+        return SWS_CS_DEFAULT;
+    }
+}
+
+// swscale writes RGB24 rows in vector blocks and may touch bytes past the last
+// pixel of a row, so the destination needs slack after its final row. A QImage's
+// own buffer has none: converting a 1080-wide frame (3240-byte rows, not a
+// multiple of 16) used to write past it and corrupt the heap, which surfaced as
+// black frames and aborts.
+constexpr std::size_t kRgb24TrailingBytes = 64;
+
+} // namespace
+
 struct VideoImageReader::State {
     std::shared_ptr<VideoStream> video;
     QFile file;
@@ -206,6 +244,7 @@ struct VideoImageReader::State {
     std::size_t next_packet = 0;
     quint64 image_index = 0;
     bool flushed = false;
+    std::vector<std::uint8_t> destination; // Padded RGB24 rows; reused per frame.
     QImage image;
 
     ~State() { sws_freeContext(scaler); }
@@ -231,88 +270,135 @@ QImage VideoImageReader::read(const Frame& frame, QString& error) {
         return fail(QStringLiteral("Invalid video frame index"));
     const auto wanted = index.pictures[frame.video_frame_index];
     const auto key = index.packets[wanted].key;
-    if (!state_ || state_->video != frame.video || state_->image_index > frame.image_index
-        || state_->next_packet < key) {
-        state_ = std::make_unique<State>();
-        state_->video = frame.video;
-        state_->file.setFileName(index.path);
-        if (!state_->file.open(QIODevice::ReadOnly))
-            return fail(state_->file.errorString());
-        if (state_->file.size() != index.bytes)
-            return fail(QStringLiteral("Video file size changed; reload the recording"));
-        if (!state_->decoder.open(index.parameters, error))
-            return fail(error);
-        state_->next_packet = key;
-    }
-    auto& state = *state_;
-    if (state.image_index == frame.image_index)
-        return state.image;
-    while (true) {
-        int status = state.decoder.receive();
-        if (status >= 0) {
-            const auto* picture = state.decoder.picture;
-            if (picture->pts != static_cast<std::int64_t>(wanted))
-                continue;
-            if (picture->decode_error_flags != 0 || (picture->flags & AV_FRAME_FLAG_CORRUPT))
-                return fail(QStringLiteral("Corrupt video frame"));
-            QImage image(picture->width, picture->height, QImage::Format_RGB888);
-            if (image.isNull())
-                return fail(QStringLiteral("Insufficient memory for video image"));
-            state.scaler = sws_getCachedContext(
-                state.scaler, picture->width, picture->height,
-                static_cast<AVPixelFormat>(picture->format), picture->width, picture->height,
-                AV_PIX_FMT_RGB24, SWS_BILINEAR, nullptr, nullptr, nullptr);
-            if (!state.scaler)
-                return fail(QStringLiteral("Cannot convert video pixel format"));
-            const auto* coefficients = sws_getCoefficients(static_cast<int>(picture->colorspace));
-            status = sws_setColorspaceDetails(
-                state.scaler, coefficients, picture->color_range == AVCOL_RANGE_JPEG, coefficients,
-                1, 0, 1 << 16, 1 << 16);
-            if (status < 0)
-                return fail(video_error(status));
-            std::uint8_t* pixels[4]{image.bits()};
-            if (image.bytesPerLine() > std::numeric_limits<int>::max())
-                return fail(QStringLiteral("Video image stride is too large"));
-            const int strides[4]{static_cast<int>(image.bytesPerLine())};
-            status = sws_scale(
-                state.scaler, picture->data, picture->linesize, 0, picture->height, pixels,
-                strides);
-            if (status != picture->height)
-                return fail(QStringLiteral("Cannot convert video frame"));
-            state.image_index = frame.image_index;
-            state.image = image;
+    // Two attempts: a resumed decoder can reach the end of the stream without the
+    // requested picture when that picture depends on a keyframe which is no longer
+    // resident. Decode again from that keyframe before reporting no image, so a
+    // single stale resume never turns into a black frame.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (attempt > 0 || !state_ || state_->video != frame.video
+            || state_->image_index > frame.image_index || state_->next_packet < key) {
+            state_ = std::make_unique<State>();
+            state_->video = frame.video;
+            state_->file.setFileName(index.path);
+            if (!state_->file.open(QIODevice::ReadOnly))
+                return fail(state_->file.errorString());
+            if (state_->file.size() != index.bytes)
+                return fail(QStringLiteral("Video file size changed; reload the recording"));
+            QString reason;
+            if (!state_->decoder.open(index.parameters, reason))
+                return fail(reason);
+            state_->next_packet = key;
+        }
+        auto& state = *state_;
+        if (state.image_index == frame.image_index && !state.image.isNull())
+            return state.image;
+        QString reason;
+        const auto unavailable = [&](const QString& text) -> QImage {
+            reason = text;
+            return {};
+        };
+        auto image = [&]() -> QImage {
+            while (true) {
+                int status = state.decoder.receive();
+                if (status >= 0) {
+                    const auto* picture = state.decoder.picture;
+                    if (picture->pts != static_cast<std::int64_t>(wanted))
+                        continue;
+                    if (picture->decode_error_flags != 0
+                        || (picture->flags & AV_FRAME_FLAG_CORRUPT))
+                        return unavailable(QStringLiteral("Corrupt video frame"));
+                    if (picture->width <= 0 || picture->height <= 0)
+                        return unavailable(QStringLiteral("Empty video frame"));
+                    // RGB24 rows keep QImage's 32-bit scanline alignment; the tail
+                    // padding lets swscale overrun the last pixel of the last row.
+                    const qint64 row_bytes = static_cast<qint64>(picture->width) * 3;
+                    const qint64 stride = (row_bytes + 3) & ~qint64{3};
+                    const auto needed =
+                        static_cast<std::size_t>(stride * picture->height) + kRgb24TrailingBytes;
+                    if (state.destination.size() < needed)
+                        state.destination.resize(needed);
+                    state.scaler = sws_getCachedContext(
+                        state.scaler, picture->width, picture->height,
+                        static_cast<AVPixelFormat>(picture->format), picture->width,
+                        picture->height, AV_PIX_FMT_RGB24, SWS_BILINEAR, nullptr, nullptr,
+                        nullptr);
+                    if (!state.scaler)
+                        return unavailable(QStringLiteral("Cannot convert video pixel format"));
+                    const auto* coefficients = sws_getCoefficients(sws_coefficients(*picture));
+                    status = sws_setColorspaceDetails(
+                        state.scaler, coefficients, picture->color_range == AVCOL_RANGE_JPEG,
+                        coefficients, 1, 0, 1 << 16, 1 << 16);
+                    if (status < 0)
+                        return unavailable(video_error(status));
+                    if (stride > std::numeric_limits<int>::max())
+                        return unavailable(QStringLiteral("Video image stride is too large"));
+                    // Rows stay contiguous and the padding above absorbs the tail
+                    // writes swscale makes past the last pixel.
+                    std::uint8_t* pixels[4]{state.destination.data()};
+                    const int strides[4]{static_cast<int>(stride)};
+                    status = sws_scale(state.scaler, picture->data, picture->linesize, 0,
+                                       picture->height, pixels, strides);
+                    if (status != picture->height)
+                        return unavailable(QStringLiteral("Cannot convert video frame"));
+                    // Copy out of the reused buffer: the returned image must not
+                    // change when the next frame overwrites it.
+                    QImage converted(state.destination.data(), picture->width, picture->height,
+                                     static_cast<int>(stride), QImage::Format_RGB888);
+                    QImage independent = converted.copy();
+                    if (independent.isNull())
+                        return unavailable(QStringLiteral("Insufficient memory for video image"));
+                    state.image_index = frame.image_index;
+                    state.image = independent;
+                    return independent;
+                }
+                if (status != AVERROR(EAGAIN))
+                    return unavailable(
+                        status == AVERROR_EOF ? QStringLiteral("Video frame not found")
+                                              : video_error(status));
+                if (state.next_packet == index.packets.size()) {
+                    if (state.flushed)
+                        return unavailable(QStringLiteral("Video decoder did not finish"));
+                    status = state.decoder.send(nullptr);
+                    state.flushed = true;
+                } else {
+                    const auto& entry = index.packets[state.next_packet];
+                    auto* packet = state.decoder.packet;
+                    av_packet_unref(packet);
+                    status = av_new_packet(packet, entry.bytes);
+                    if (status < 0)
+                        return unavailable(video_error(status));
+                    // Network and MTP backends return short reads; finish the packet
+                    // instead of treating a boundary as a corrupt frame.
+                    qint64 offset = 0;
+                    if (!state.file.seek(entry.offset))
+                        return unavailable(QStringLiteral("Incomplete video packet"));
+                    while (offset < entry.bytes) {
+                        const auto count = state.file.read(
+                            reinterpret_cast<char*>(packet->data) + offset,
+                            entry.bytes - offset);
+                        if (count <= 0)
+                            return unavailable(QStringLiteral("Incomplete video packet"));
+                        offset += count;
+                    }
+                    packet->pts = static_cast<std::int64_t>(state.next_packet++);
+                    packet->dts = AV_NOPTS_VALUE;
+                    packet->pos = entry.offset;
+                    packet->flags = entry.flags;
+                    status = state.decoder.send(packet);
+                    av_packet_unref(packet);
+                }
+                if (status < 0)
+                    return unavailable(video_error(status));
+            }
+        }();
+        if (!image.isNull())
             return image;
-        }
-        if (status != AVERROR(EAGAIN))
-            return fail(
-                status == AVERROR_EOF ? QStringLiteral("Video frame not found")
-                                      : video_error(status));
-        if (state.next_packet == index.packets.size()) {
-            if (state.flushed)
-                return fail(QStringLiteral("Video decoder did not finish"));
-            status = state.decoder.send(nullptr);
-            state.flushed = true;
-        } else {
-            const auto& entry = index.packets[state.next_packet];
-            auto* packet = state.decoder.packet;
-            av_packet_unref(packet);
-            status = av_new_packet(packet, entry.bytes);
-            if (status < 0)
-                return fail(video_error(status));
-            if (!state.file.seek(entry.offset)
-                || state.file.read(reinterpret_cast<char*>(packet->data), entry.bytes)
-                       != entry.bytes)
-                return fail(QStringLiteral("Incomplete video packet"));
-            packet->pts = static_cast<std::int64_t>(state.next_packet++);
-            packet->dts = AV_NOPTS_VALUE;
-            packet->pos = entry.offset;
-            packet->flags = entry.flags;
-            status = state.decoder.send(packet);
-            av_packet_unref(packet);
-        }
-        if (status < 0)
-            return fail(video_error(status));
+        // Never keep a half-consumed decoder: the next read starts from a keyframe.
+        state_ = nullptr;
+        if (attempt == 1)
+            return fail(reason);
     }
+    return fail(QStringLiteral("Video decoder did not finish"));
 }
 
 } // namespace dart::tools::video_player

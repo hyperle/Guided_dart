@@ -373,7 +373,7 @@ class PreviewInputChecks(Sc132gsFixture):
                                        self.click(19, 29), ())
         order = []
         self.frame.get_histogram.side_effect = lambda **kw: order.append("sample") or self.color_histogram()
-        self.frame.draw_rectangle.side_effect = lambda *a, **kw: order.append("draw")
+        self.overlay.draw_rectangle.side_effect = lambda *a, **kw: order.append("draw")
         detector.process.side_effect = lambda *a, **kw: order.append("detect")
         with patch.object(self.script, "ColorTargetDetector", return_value=detector):
             self.run_main()

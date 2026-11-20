@@ -3,8 +3,9 @@
 The script measures the four Bayer phases before ISP processing.  Run it in the
 CanMV IDE with the lens and target kept still:
 
-* ``CALIBRATION_STAGE = "both"``: cover the lens, press Enter, then expose a
-  matte white/18% grey target and press Enter again.  This is the normal mode.
+* ``CALIBRATION_STAGE = "both"``: cover the lens and click Continue in the IDE
+  preview, then expose a matte white/18% grey target and click Continue again.
+  This is the normal mode.  The preview displays a confirmation panel, not RAW.
 * ``CALIBRATION_STAGE = "black"``: save only the covered-lens black reference.
 * ``CALIBRATION_STAGE = "white"``: load the saved black reference and measure
   the target.  This is useful when changing the target requires restarting the
@@ -15,9 +16,10 @@ SC132GS ISP CManualWb block as ``[R, Gr, Gb, B]``.  The raw phase measurements
 in the result are ordered ``[B, G1, G2, R]`` (BGGR).
 
 This produces a gain estimate; it does not modify the ISP scene JSON in /bin.
-Copy the reported ``manual_gain`` values into the matching SC132GS manual scene,
-then validate with a grey card and a colour chart.  The RAW path is intentional:
-RGB565 has already passed demosaic, CCM, gamma and other ISP stages.
+Write the reported ``manual_gain`` into the matching SC132GS manual scene with
+``tools/sc132gs_wb_apply.py``, then validate with a grey card and a colour
+chart.  The RAW path is intentional: RGB565 has already passed demosaic, CCM,
+gamma and other ISP stages.
 """
 
 import json
@@ -29,16 +31,16 @@ import time
 # ---------------- Edit these settings before running ----------------
 USE_VGA_MODE = False
 CALIBRATION_STAGE = "both"       # "black", "white" or "both"
-EXPOSURE_US = 5000
-ANALOG_GAIN = 1.0
+EXPOSURE_US = 500
+ANALOG_GAIN = 5.0
 WARMUP_FRAMES = 8
-SAMPLE_FRAMES = 30
+SAMPLE_FRAMES = 60
 FRAME_TIMEOUT_MS = 1000
-GRID_STEP = 16                    # One 2x2 Bayer cell per sampled grid point.
-ROI_FRACTION = 0.60               # Use the central area; avoid lens/shading edges.
+GRID_STEP = 4                    # One 2x2 Bayer cell per sampled grid point.
+ROI_FRACTION = 0.70               # Use the central area; avoid lens/shading edges.
 CLIP_HEADROOM = 8                 # Reject codes at/above full_scale - this value.
-MAX_CLIP_FRACTION = 0.01          # A clipped target cannot produce a WB estimate.
-MIN_SIGNAL_FRACTION = 0.10        # Require at least 10% of the range above black.
+MAX_CLIP_FRACTION = 0.001          # A clipped target cannot produce a WB estimate.
+MIN_SIGNAL_FRACTION = 0.01        # Require at least 10% of the range above black.
 MAX_GREEN_MISMATCH = 0.10         # Warn if Gr and Gb differ by more than 10%.
 MAX_FRAME_CV = 0.03               # Warn about flicker or unstable exposure.
 MAX_WB_GAIN = 8.0                 # Warn when a result is probably not trustworthy.
@@ -46,8 +48,10 @@ MAX_WB_GAIN = 8.0                 # Warn when a result is probably not trustwort
 BLACK_RESULT_PATH = "/sdcard/sc132gs_wb_black.json"
 RESULT_PATH = "/sdcard/sc132gs_wb_calibration.json"
 
-# The current SC132GS manual profile contains these fixed values.  The script
-# reports both replacement values and a correction relative to this profile.
+# The factory SC132GS manual profile contains these fixed values (the packed
+# /bin/sc132gs-1080x1280.bin gains).  The script reports both replacement values
+# and a correction relative to this profile; a board scene that was edited by
+# hand makes that ratio stale, so write the absolute manual_gain instead.
 CURRENT_PROFILE_GAIN = (1.1226616, 1.0, 1.0, 2.511838)
 
 RAW_PHASE_NAMES = ("B", "G1", "G2", "R")
@@ -352,11 +356,48 @@ class Raw10Collector:
 
 
 def _prompt(text):
+    import image
+    from machine import TOUCH
+    from media.display import Display
+
     print("[WB] " + text)
+    print("[WB] 请在 IDE 图像预览窗口点击“继续”按钮")
+    width, height = 640, 480
+    button = (160, 350, 320, 80)
+    touch = None
     try:
-        input("[WB] 按 Enter 继续: ")
-    except (EOFError, KeyboardInterrupt):
-        raise RuntimeError("等待用户确认时被中断")
+        Display.init(Display.VIRT, width=width, height=height, fps=60, to_ide=True)
+        touch = TOUCH(TOUCH.DEV_IDE, range_x=width, range_y=height)
+        panel = image.Image(width, height, image.RGB565)
+        panel.clear()
+        panel.draw_string_advanced(24, 24, 28, "SC132GS 白平衡标定", color=(255, 255, 255))
+        for index, line in enumerate(text.split("\n")):
+            panel.draw_string_advanced(24, 100 + index * 36, 24, line,
+                                       color=(255, 255, 255))
+        panel.draw_string_advanced(24, 240, 20, "准备完成后，点击下方按钮开始采集",
+                                   color=(255, 220, 0))
+        panel.draw_rectangle(*button, color=(32, 128, 64), fill=True)
+        panel.draw_string_advanced(288, 372, 32, "继续", color=(255, 255, 255))
+
+        # Discard clicks queued during the previous measurement.  Each stage
+        # requires a new mouse press after its own confirmation panel appears.
+        while touch.read(5):
+            _exitpoint()
+        while True:
+            _exitpoint()
+            Display.show_image(panel)
+            for point in touch.read(5):
+                if (point.event == TOUCH.EVENT_DOWN and
+                        button[0] <= point.x < button[0] + button[2] and
+                        button[1] <= point.y < button[1] + button[3]):
+                    return
+            time.sleep_ms(50)
+    finally:
+        try:
+            if touch is not None:
+                touch.deinit()
+        finally:
+            Display.deinit()
 
 
 def _load_black_reference():
@@ -458,7 +499,7 @@ def main():
 
         black = None
         if CALIBRATION_STAGE in ("black", "both"):
-            _prompt("请完全遮住镜头；保持曝光、增益和光路不变")
+            _prompt("请完全遮住镜头\n保持曝光、增益和光路不变")
             black = collector.collect("black")
             black_record = {
                 "version": 1,
@@ -487,7 +528,7 @@ def main():
                 raise RuntimeError("黑场文件的曝光/增益与当前设置不一致")
             black = black_record["statistics"]
 
-        _prompt("请移除镜头盖，放置均匀的白卡或 18% 灰卡，填充中央视野并避免反光")
+        _prompt("请移除镜头盖，放置白卡或 18% 灰卡\n填充中央视野，照明均匀并避免反光")
         target = collector.collect("target")
         if target["clip_fraction"] > MAX_CLIP_FRACTION:
             print("[WARN] target is clipped; the final result will be rejected")
