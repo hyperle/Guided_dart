@@ -130,20 +130,21 @@ endif()
 # 模块子目录只放源码，不再各自持有 CMakeLists.txt。
 find_package(Threads REQUIRED)
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/include")
-add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/runtime")
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/src")
+add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/tools/probes")
 
 if(CMAKE_CROSSCOMPILING)
   add_subdirectory(tools/pwm_swing EXCLUDE_FROM_ALL)
 endif()
 
 include(CTest)
-if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
+option(DART_BUILD_TESTS "Build host regression tests" OFF)
+if(DART_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
   add_subdirectory(tests)
 endif()
 
 # Standalone component reference; build explicitly with --target component_example.
-if(DART_BUILD_TOOLS)
+if(DART_BUILD_TOOLS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/component_example/CMakeLists.txt")
   add_subdirectory(tools/component_example EXCLUDE_FROM_ALL)
 endif()
 

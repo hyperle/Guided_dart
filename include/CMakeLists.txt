@@ -212,6 +212,16 @@ file(GLOB_RECURSE _platform_sources CONFIGURE_DEPENDS
 dart_add_cpp_library(dart_platform ${_platform_sources})
 target_link_libraries(dart_platform PUBLIC Threads::Threads)
 
+# IMU service owner: one device, one sampling session, one latest-pose port.
+dart_add_cpp_library(dart_imu_logging "${_imu_dir}/session.cpp")
+target_link_libraries(dart_imu_logging PUBLIC dart_imu dart_platform Threads::Threads)
+dart_add_cpp_library(dart_imu_owner "${_imu_dir}/owner.cpp")
+target_link_libraries(dart_imu_owner PUBLIC dart_imu_logging dart_platform Threads::Threads)
+
+# Camera frame owner: the only VICAP holder; shares reference counted frames.
+dart_add_cpp_library(dart_frame_owner "${_camera_dir}/frame_owner.cpp")
+target_link_libraries(dart_frame_owner PUBLIC dart_camera_acl dart_platform Threads::Threads)
+
 dart_add_cpp_library(dart_pwm "${_dart_src}/pwm/interface.cpp" "${_dart_src}/pwm/session.cpp")
 target_link_libraries(dart_pwm PUBLIC dart_platform Threads::Threads)
 if(DART_PWM_K230)

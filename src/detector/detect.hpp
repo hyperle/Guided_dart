@@ -10,7 +10,6 @@
 #include <string_view>
 
 #include "camera/interface.hpp"
-#include "runtime/component.hpp"
 #include "src/detector/color.hpp"
 #include "src/detector/target.hpp"
 #include "src/detector/track.hpp"
@@ -127,31 +126,6 @@ private:
     ColorTable colors_{};
     Workspace workspace_{};
     camera::FrameInfo prepared_{};
-};
-
-// Per-cycle diagnostics are copied values. Pixels and leases are only borrowed
-// during consume_frame, before Detector releases or the consumer moves the lease.
-struct DetectorStatus {
-    camera::AcquireStatus acquisition = camera::AcquireStatus::kNoFrame;
-    std::optional<camera::CameraError> camera_error{}, release_error{};
-    std::optional<DetectionError> detection_error{};
-    std::chrono::microseconds acquire_time{}, detect_time{};
-    std::uint32_t consecutive_acquire_errors = 0;
-    std::uint32_t span_high_water = 0;
-    bool vision_enabled = false;
-    bool acquired_frame = false;
-    bool released_frame = false;
-};
-
-class DetectorFactory final {
-public:
-    using FrameConsumer = std::function<void(camera::FrameLease&, const DetectResult*)>;
-
-    // Every borrowed dependency must outlive the component. The target port is
-    // write-only; binding it to Blackboard::target gives Detector sole publication.
-    static std::expected<std::unique_ptr<executor::Component>, executor::Error> create(
-        const executor::Component::Spec& spec, camera::ICamera& camera,
-        executor::Output<Point> target, DetectorStatus& status, FrameConsumer consume_frame = {});
 };
 
 } // namespace dart::detection

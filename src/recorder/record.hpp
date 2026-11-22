@@ -16,7 +16,6 @@
 #include "camera/frame_view.hpp"
 #include "recorder/config.hpp"
 #include "recorder/error.hpp"
-#include "runtime/component.hpp"
 #include "system/write_control.hpp"
 
 namespace dart::recorder {
@@ -145,6 +144,41 @@ public:
     bool limit_reached() const noexcept { return limit_.load(std::memory_order_acquire); }
     Error last_error() const noexcept { return error_.load(std::memory_order_acquire); }
     void set_error(Error error) noexcept { error_.store(error, std::memory_order_release); }
+    // Recorder tick accounting; the owning component is the only writer.
+    void count_encode_attempt() noexcept { ++encode_attempts_; }
+    void count_encoded() noexcept { ++encoded_; }
+    void count_timed_out() noexcept { ++timed_out_; }
+    void count_buffer_dropped() noexcept { ++buffer_dropped_; }
+    void count_stopped() noexcept { ++stopped_; }
+    void record_pack_time(std::uint64_t us) noexcept {
+        pack_total_us_.fetch_add(us, std::memory_order_relaxed);
+        auto previous = pack_max_us_.load(std::memory_order_relaxed);
+        while (us > previous
+               && !pack_max_us_.compare_exchange_weak(previous, us, std::memory_order_relaxed)) {
+        }
+    }
+    void set_drain_us(std::uint64_t us) noexcept { drain_us_ = us; }
+    void next_generation() noexcept { ++generation_; }
+    // Session lifecycle events; only the recorder component publishes them.
+    void reset_session() noexcept {
+        input_ = accepted_ = written_ = downsampled_ = busy_ = timed_out_ = stopped_ = invalid_ = 0;
+        encode_attempts_ = encoded_ = enqueued_ = write_attempts_ = 0;
+        write_fail_ = event_dropped_ = lease_release_fail_ = bytes_ = pack_total_us_ = io_total_us_ = io_max_us_ = 0;
+        space_total_us_ = open_total_us_ = write_total_us_ = close_total_us_ = 0;
+        pack_max_us_ = buffer_copy_total_us_ = buffer_copy_max_us_ = drain_us_ = 0;
+        queued_ = release_pending_ = queue_high_water_ = 0;
+        buffer_dropped_ = buffered_ = buffer_high_water_ = 0;
+        limit_ = false;
+        error_ = Error::kNone;
+    }
+    void publish_session(SessionEvent::Kind kind, SessionEvent::Reason reason) noexcept {
+        const SessionEvent event{kind, reason, generation(), details(), stats(), last_error()};
+        std::lock_guard lock(session_mutex_);
+        if (session_count_ == session_events_.size()) { ++session_events_dropped_; return; }
+        session_events_[session_tail_] = event;
+        session_tail_ = (session_tail_ + 1U) % session_events_.size();
+        ++session_count_;
+    }
     static std::string_view error_text(Error error) noexcept {
         switch (error) {
         case Error::kNone: return "none";
@@ -162,27 +196,7 @@ public:
     }
 private:
     friend class FrameChannel;
-    friend class Recorder;
     friend class BufferedStorage;
-    void publish_session(SessionEvent::Kind kind, SessionEvent::Reason reason) noexcept {
-        const SessionEvent event{kind, reason, generation(), details(), stats(), last_error()};
-        std::lock_guard lock(session_mutex_);
-        if (session_count_ == session_events_.size()) { ++session_events_dropped_; return; }
-        session_events_[session_tail_] = event;
-        session_tail_ = (session_tail_ + 1U) % session_events_.size();
-        ++session_count_;
-    }
-    void reset_session() noexcept {
-        input_ = accepted_ = written_ = downsampled_ = busy_ = timed_out_ = stopped_ = invalid_ = 0;
-        encode_attempts_ = encoded_ = enqueued_ = write_attempts_ = 0;
-        write_fail_ = event_dropped_ = lease_release_fail_ = bytes_ = pack_total_us_ = io_total_us_ = io_max_us_ = 0;
-        space_total_us_ = open_total_us_ = write_total_us_ = close_total_us_ = 0;
-        pack_max_us_ = buffer_copy_total_us_ = buffer_copy_max_us_ = drain_us_ = 0;
-        queued_ = release_pending_ = queue_high_water_ = 0;
-        buffer_dropped_ = buffered_ = buffer_high_water_ = 0;
-        limit_ = false;
-        error_ = Error::kNone;
-    }
     mutable std::mutex details_mutex_;
     Details details_{};
     std::mutex session_mutex_;
@@ -201,15 +215,6 @@ private:
     std::atomic<std::uint32_t> queued_{0}, release_pending_{0}, queue_high_water_{0};
     std::atomic<std::uint64_t> buffer_dropped_{0};
     std::atomic<std::uint32_t> buffered_{0}, buffer_high_water_{0};
-};
-
-class FrameChannel;
-class RecorderFactory final {
-public:
-    // Channel, status, and optional write control outlive the component and its runner.
-    static std::expected<std::unique_ptr<executor::Component>, executor::Error> create(
-        const executor::Component::Spec& spec, Config config, FrameChannel& frames,
-        RecorderStatus& status, platform::WriteControl* writes = nullptr);
 };
 
 } // namespace dart::recorder

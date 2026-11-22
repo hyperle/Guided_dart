@@ -14,6 +14,10 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 TOKENS = r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|(?<![\w])\'(?:\\.|[^\'\\\n])*\''
 
+# Standalone board programs under src are not L4 domain code: the boot-time
+# launcher is plain POSIX C and the probes deliberately touch SDK headers.
+PLATFORM_EXEMPT = {('src', 'launcher')}
+
 
 def strip_literals(text):
     return re.sub(TOKENS, lambda match: re.sub(r'[^\n]', ' ', match.group()), text)
@@ -35,7 +39,7 @@ def source_errors(relative, text):
     for include in includes_in(text):
         if include.endswith('.cpp'):
             errors.append(f'{relative}: including .cpp is forbidden: {include}')
-        if relative.parts[0] == 'src':
+        if relative.parts[0] == 'src' and relative.parts[:2] not in PLATFORM_EXEMPT:
             if (include.startswith(('sys/', 'camera/k230/', 'spi/'))
                     or include in ('unistd.h', 'fcntl.h', 'pthread.h', 'signal.h', 'dirent.h')
                     or re.match(r'(?:mpi_|k_|drv_).*\.h$', include)):

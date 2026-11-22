@@ -59,7 +59,7 @@ for name in launcher dart_app imu_raw_probe list pwm_swing; do
     [[ -z "${TARGET}" || "${TARGET}" == "${name}" ]] || continue
     if [[ "${name}" == list ]]; then
         NAMES+=(startup_final.list)
-        SOURCES+=("${REPO_ROOT}/runtime/launcher/startup.list")
+        SOURCES+=("${REPO_ROOT}/src/launcher/startup.list")
     else
         NAMES+=("${name}")
         SOURCES+=("$(rtos_artifact_path "${name}")")

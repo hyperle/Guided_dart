@@ -1,4 +1,4 @@
-#include "runtime/recording_trigger.hpp"
+#include "src/app/recording_trigger.hpp"
 
 #include <cmath>
 #include <cstdint>

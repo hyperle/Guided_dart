@@ -1,7 +1,7 @@
 #ifndef DART_CORE_STATUS_H
 #define DART_CORE_STATUS_H
 
-#include <stdint.h>
+#include <cstdint>
 
 typedef int32_t dart_status_t;
 enum {
