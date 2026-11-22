@@ -355,7 +355,7 @@ void Session::compress() noexcept {
             &output.size);
         lock.lock();
         raw_busy_[raw_index] = false;
-        if (result == DART_STATUS_OK) {
+        if (result == DART_OK) {
             jpeg_pending_ = jpeg_index;
             ++counts_[kEncoded];
         } else {

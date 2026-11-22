@@ -1,164 +1,46 @@
 # ============================================================================
-# launcher 开机自启动清单 —— 本文件是**源码母版**（runtime/launcher/startup.list）
+# launcher 开机清单 —— 只回答一个问题：这次上电跑哪个 ELF
 #
-# 板端运行时默认读 /sdcard/app/startup_final.list（launcher 源码里的
-# DEFAULT_LIST；也可用 argv[1] 指定其它清单）。部署时把本文件拷到板端并改名为：
+# 本文件是**源码母版**；板端运行时默认读 /sdcard/app/startup_final.list
+# （launcher 的 DEFAULT_LIST；也可用 argv 指定其它清单）。部署时拷到板端并改名：
 #     /sdcard/app/startup_final.list          （与 launcher 同目录）
-# 之后直接编辑 SD 卡上这一份即可，无需重编 launcher。
 #
-# 语法（每行一条，与 v1 兼容）:
-#     绝对路径 [参数...] [&]
-#     - 行尾带 "&"  -> 后台启动，不等待，适合常驻业务（本程序）；
-#                      由 launcher 监督：waitpid + kill(pid,0) 双重判定回收。
-#     - 行尾带 "&!" -> 后台启动，收到程序完成标记后等 5 秒重新启动；适合分段录像。
-#     - 不带 "&"    -> 前台启动，等它退出后才执行下一行，适合初始化类程序。
-#     - 以 '#' 开头或空行 -> 注释，被忽略。
-#     - 每行总长不超过 511 字符，token 数不超过 31 个（路径 + 最多 31 个参数）。
-#     - 解析器不做引号/转义：参数里不能有空格。
+# ----------------------------------------------------------------------------
+# 语法（严格，解析失败即报错退出，不静默忽略）：
 #
-# 更新方式：直接替换 /sdcard/app/ 下对应 ELF（或改本清单），重启即生效。
-#   前提：开机自启命令指向文件系统路径
-#     RT-Smart Configuration -> Rtsmart auto execute command string = /sdcard/app/launcher
-#   而不是 @preload / fastboot 快起：快起跑的是烧在镜像固定位置的 rtapp 备份，
+#   /绝对路径                          <- 唯一有效形式，整个文件只允许一行
+#   # 注释 或 空行                     <- 忽略
+#
+#   其它一律失败：第二个 token、行尾 & 或 &!、相对路径、第二条有效行、行内空白。
+#   单行 <= 511 字符。
+# ----------------------------------------------------------------------------
+# 为什么没有参数：
+#   应用的组件集合、接线和全部参数都在编译期写定（见 src/app/main.cpp 与各
+#   Config 类型）。清单不是应用的第二套命令行：launcher 用 execv 只传路径，
+#   应用永远收不到 argv。手写 --vision/--servo-*/--seconds 这类 token 会让
+#   清单解析失败。
+#
+#   需要手动调试（换曝光、限时取证、看某档录像格式）时，在 msh 里直接跑：
+#       msh> /sdcard/app/dart_app
+#   不要把它写进本清单，也不要和自启实例同时跑：两者都会独占 VICAP/VB。
+# ----------------------------------------------------------------------------
+# 更新方式：
+#   - 换 payload：改下面这一行的路径；
+#   - 换版本：直接替换 /sdcard/app/ 下对应 ELF；
+#   - 上传中被打断的清单可存成 <list>.next，下次上电 launcher 原子转正
+#     （FAT 覆盖已存在文件不可靠；旧清单保留为 <list>.previous）。
+#
+# 前提：开机自启命令指向文件系统路径
+#   RT-Smart Configuration -> Rtsmart auto execute command string = /sdcard/app/launcher
+#   而不是 @preload / fastboot：快起跑的是烧在镜像固定位置的 rtapp 备份，
 #   根本不读文件系统，替换 SD 卡文件无效（secure boot 下强制 @preload，本方案不可用）。
 #
-# ----------------------------------------------------------------------------
-# 【硬约束】本清单里只允许出现**一条** dart_app
-#
-# v1 现场证据（2025-09-16，7 次开机、28 次前台启动）：清单里放多条同类程序时，
-# 5 个实例几乎同时抢 VB/VICAP，只有 9 次写出日志，其余静默死掉，活下来的那个把
-# VB 占住，后面每个都撞 FATAL: vb_set_config。
-# v2 的相机 ACL 在 create() 里自建并独占 dart_media（全局 VB + VICAP/VB 池），
-# 因此"识别"与"录像"必须在同一个 dart_app 进程内完成（runtime/application.cpp 组装）；
-# 拆成两个 ELF 就需要先设计帧共享通道，当前没有。
-# 一次上电只放一条，换配置就改这一行。
-# ----------------------------------------------------------------------------
+# 硬约束：
+#   1. 一次上电只允许一个 payload。相机 ACL 在 create() 里独占 dart_media
+#      （全局 VB + VICAP/VB 池），第二个进程会撞 vb_set_config 静默死掉
+#      （v1 现场证据：7 次开机、28 次前台启动，只有 9 次写出日志）。
+#   2. launcher 没有后台项、没有自动重启：它起一个子进程、捕获 console、
+#      等它退出、记录退出状态、自己退出。
+# ============================================================================
 
-# ---- IMU 历史诊断（本轮停用，保留手动复现说明）----
-# v9 启动审计（--startup-audit）修正两处初始化规范问题：
-# v8（--gyro-core）结论见 records/imu-gyro-core-v8/README.md：器件为正品 IIM-42652、
-# 初始化正确，但陀螺仪测量通路自复位起未产生任何一帧，属器件/板级问题。
-#
-# 本轮修正：
-# 1) INTF_CONFIG4 (0x7A) 不再整字节写 0x02。SPI_AP_4WIRE(bit1) 复位即为 1，那笔写对目标位
-#    毫无作用，只会把 bit7 保留位从 1 清成 0，违反 DS-000440 第 67/97 页。
-#    现在只读校验 bit1 并原样记录整字节；假 HAL 测试断言该寄存器永不写入。
-# 2) 新增"进入即读"零写入快照（imu_audit op=entry / op=entry_sample）：
-#    记录 SPI 建链后第一时间读到的 REG_BANK_SEL/WHO_AM_I/INTF0/1/PWR_MGMT0/量程、
-#    以及 0x1D..0x2A 原始块，随后 1 秒观察 PWR_MGMT0 是否被别的写者改动
-#    （sensor_config_writes=0）。INT_STATUS 故意不读，因为它读后即清。
-#    判据：冷上电应读到 PWR_MGMT0=0x00 且 14 字节块全 -32768（手册第 62/68/80 页：
-#    POR 进入 sleep）；若为 0x0F 或块里已有有效样本，说明此前已有别的驱动/进程开过六轴。
-# 3) 三组对照均只读校验 SPI_AP_4WIRE：CLKIN 外部时钟、内部自动/RC 时钟，并保留保留位。
-# 需要复现 v8 诊断时手动运行（必须先停掉本行进程）：
-#   /sdcard/app/imu_raw_probe /data/app/logs/imu_core_v8_probe.log --gyro-core
-#
-# ---- v10 计量模式（--metrology）：无仪表条件下继续定位陀螺仪 ----
-# 1) FIFO_COUNT 做 ODR 计量：手册第 60 页规定 ODR 按 f_clkin/32 缩放，故 1 kHz 档配板上
-#    32.768 kHz 晶振应实测 1024 Hz。四组对照（CLKIN / 内部自动 / 内部自动仅加速度 / 强制 RC）
-#    同时回答"晶振是否真的在给芯片供时钟"和"器件是否切到了陀螺仪 MEMS 振荡器"。
-# 2) INT_STATUS bit5 PLL_RDY 专项窗口（历史从未出现）。
-# 3) FIFO 包通路：Packet 3 里是否有陀螺仪包（感测寄存器之外的第二条读出通路）。
-# 4) TMST_VALUE 两条读出路径，且置 TMST_TO_REGS_EN=1（第 85 页：该位为 0 时读回 0，
-#    所以 v8 的 delta=0 结论必须在置位后复测）。
-# 计量结论见 records/imu-metrology-v11/README.md：
-#   - RTC_MODE=1（原生产配置）会让整颗 IMU 停摆 —— 板上 32.768 kHz 晶振未到 Pin 9；
-#     生产固件已改为 use_external_clock=0（见 include/firmware/src/board/k230.cpp）。
-#   - 陀螺仪在感测寄存器与 FIFO 两条通路都只给 -32768，属器件级故障。
-# 需要复现计量时手动运行（先停掉本行进程）：
-#   /sdcard/app/imu_raw_probe /data/app/logs/imu_met_v12_probe.log --metrology
-# 六轴 LN 唤醒 + 原始寄存器轮询（本轮停用）：
-# /sdcard/app/imu_raw_probe /data/app/logs/imu_poll_v12.log &
-
-# ---- 四路舵机 PWM 测试（停用；需要时单独部署并手动运行）----
-# 333 Hz，1520 us 中心，1420..1620 us 正弦摆动；每次开机运行一轮，约 43 秒。
-# 普通 & 只监督退出，不重启；不要改为 &!，以免反复摆动。
-# 日志：/data/app/logs/pwm_swing.console.log。
-# /sdcard/app/pwm_swing &
-
-# ---- 本轮启用：识别 → 全图坐标 → 两轴映射 → 四路 PWM ----
-# 数组顺序为 CH1～CH4，方向由下方两轴增益的正负号确定。
-# 两轴比例和方向以本行的 --servo-horizontal / --servo-vertical 参数为准。
-# 像素误差均为目标减瞄准点：640x480 默认 horizontal=x-320、vertical=y-240。
-# 本清单零点为 1445,1490,1150,1475 µs；合成增量限幅以 --servo-max-delta 为准。
-# --servo-max-delta 只限制相对初始位置的合成增量，修改零点无需同步修改绝对上下限。
-# 预设点自动取实际图像中心；无目标/超时回零点。IMU、Wi-Fi 关闭。
-# 录像使用单文件无损灰度 PNG（pngs），目标 30 FPS；待写帧超过一帧周期（约 33.3 ms）丢弃，不补写过期帧。
-# 录像：/data/app/records/rec_NNNN/img/recording.pngs；帧边界见 logs/frames.csv。
-# 坐标：/data/app/records/detection.csv（valid/cx/cy）；
-# 输出：/data/app/logs/dart_app.log（module=servo，pulse_us 为实际下发值）。
-/sdcard/app/dart_app --exp 250 --vision on --pwm on --record on --rec-fps 30 --rec-format h264 --threshold 50 --servo-initial 1445,1490,1150,1475 --servo-max-delta 150 --servo-horizontal -1.0,-1.0,1.0,1.0 --servo-vertical 1.0,-1.0,-1.0,1.0 --det-csv /data/app/records/detection.csv --log /data/app/logs/dart_app.log --seconds 10 &
-
-# ---- 纯视觉舵机输出 + 录像（备用配置，本轮停用）----
-# PWM 由 dart_app 独占，不能与 pwm_swing 同时运行。
-# 下方备用命令未指定两轴增益，因此四路保持各自初始脉宽。
-# 方向/比例标定后可追加 --servo-horizontal A,B,C,D 和 --servo-vertical A,B,C,D。
-# 零点标定（四路 initial_us）：由 --servo-initial 配置，组件接线见 runtime/APPLICATION.md。
-#   标定时先注释本行再重启，避免自启实例与手跑实例抢 VICAP/PWM；也可直接改本行
-#   的 --servo-initial 后重启；注意每行参数 token 上限。
-# 日志:  /data/app/logs/dart_app.log（日志线程按批 fsync 并关闭；launcher 另写
-#        /data/app/logs/launcher.log 与 dart_app.console.log）
-# 录像:  /data/app/records/rec_NNNN/img/recording.pgm（备用 PGM 灰度连续流，目标 30 FPS）
-#        /data/app/records/rec_NNNN/logs/frames.csv（每帧一行的放行记录）
-# 识别:  /data/app/records/detection.csv（每帧一行：目标/质心/扫描窗口/候选数）
-# 程序在 /sdcard/app，不加载 ISP 配置；录像和日志写入 /data 分区。
-#
-# 相机模式、尺寸、帧率与 CSI 由 K230 实现和固件板级配置管理，上层只消费图像。
-# 参数含义（runtime/argument_parser.cpp 的 usage；曝光/阈值需要板端验证）：
-#   --exp 400                  本轮核对固定曝光 400 行，帧长 600 行。
-#                              应用省略参数时默认 400 行，帧长 600 行，
-#                              通过现有传感器接口写入，无需标定像素时钟或修改固件。
-#                              --exp 0 保留传感器初始曝光；RAW 直采不支持 --ae。
-#   --threshold 50            灰度候选下限；相机与预览始终保留灰度。
-#   --min-contrast 12         候选均值至少比周围背景高 12 灰度级（默认值，无需追加）。
-#   --record on --rec-fps 30   目标每秒保存 30 帧灰度 PGM，按接收时间采样，与采集帧率独立；
-#                              写盘在录像线程，输入不足或写盘忙时实际帧率会降低，
-#                              队列满即丢（rec_busy），待写超时丢弃（rec_timed_out），不阻塞采集。
-#   --rec-timeout-ms 0        默认按一帧周期设超时，30 FPS 时为 33,334 µs；可显式设置毫秒数。
-#   --rec-keep 0             每次启动新建 rec_NNNN，保留复位前的录像目录。
-#   本轮 PGM 最多 500 MB（500,000,000 字节，含每帧文件头）；下一张放不下时停止录像，
-#   640x480、30 FPS 时约 9.2 MB/s、约 54 秒达上限；写盘实际速度需重新验证。
-#   多帧合并到一个文件，不创建续录轮次。识别和 PWM 继续运行，直到复位或停止信号。
-#   /data 分区总占用上限为 2 GB（2,000,000,000 字节），计入旧录像、日志及分配开销；
-#   在总量上限及物理剩余空间内均预留 64 MiB，不足时停录，保留已有录像。
-#   --det-csv .../detection.csv  识别结果 CSV；= off 关闭。板端复盘识别必须留它。
-#   不设 --seconds，不自动重启；退出时：
-#                              关闭 PWM → 录像线程收尾取净 → 排空租约 → camera.stop →
-#                              销毁相机 → 摘要行 "step=summary"。一轮上电即可同时
-#                              回答：有没有拉起来 / 采集通不通 / 识别有没有目标 /
-#                              录像落没落盘 / 收尾干不干净。
-# /sdcard/app/dart_app --exp 400 --vision on --pwm on --record on --rec-fps 30 --rec-keep 0 --rec-format pgm --raw-layout packed10-lsb --threshold 50 --rec-dir /data/app/records --det-csv /data/app/records/detection.csv --log /data/app/logs/dart_app.log &
-
-# 纯视觉控制不依赖 IMU。需要独立 IMU 日志时，可追加 --imu on --imu-bus 1 --imu-cs 14，
-# 同时删去其它默认参数以满足清单 token 上限。IMU 不参与 PWM 计算。
-
-# ---- 先手动验证，再交给 launcher（强建议）----
-# 上电前先在 msh 里手跑一条，确认曝光/路径都对，再把它放进自启清单：
-#   msh> /sdcard/app/launcher -t                      # 只校验清单，不启动任何进程
-#   msh> /sdcard/app/dart_app --seconds 10 --record off --pwm off   # 只验证采集+识别
-#   msh> /sdcard/app/dart_app --seconds 10   # 再验证录像落盘
-# 手工验证时不要和 launcher 同时跑：两者都会独占 VICAP。
-
-# ---- 换档示例（一次只改一个变量）----
-# 只识别不录像（不拷贝、不建录像线程；release 由采集线程直接做）:
-# /sdcard/app/dart_app --exp 2560 --vision on --record off --seconds 90 &
-
-# 只录像不识别（量采集+写盘开销的基线）:
-# /sdcard/app/dart_app --exp 2560 --vision off --record on --rec-fps 30 --seconds 90 &
-
-# 二值化取证（DBV 自适应压缩，仅导出候选阈值位图，不保存识别用的灰度细节）:
-# /sdcard/app/dart_app --exp 2560 --record on --rec-format dbv --threshold 128 --seconds 90 &
-
-# 本机已实测 MCM RAW10 为 packed10-lsb，640 像素行占 800 字节。
-
-# 长跑稳定性（30 分钟，无 --seconds 时只能靠 SIGINT/SIGTERM 或 --max-acquire-errors 退出）:
-# /sdcard/app/dart_app --exp 2560 --record on --rec-fps 4 --seconds 1800 &
-
-# ---- 调试工具（手动跑，别自启）----
-# launcher 自身：
-
-#   msh> /sdcard/app/launcher -h                      # 用法
-#   msh> /sdcard/app/launcher -t /tmp/my.list         # 校验另一份清单
-#   msh> /sdcard/app/launcher -n                      # 拉起后不进入监督，立即返回
-
-# 空清单（只有注释）时 launcher 启动后正常退出，可用于"只验证自启命令指向对不对"。
+/sdcard/app/dart_app

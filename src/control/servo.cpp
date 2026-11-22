@@ -72,6 +72,7 @@ private:
             record_error(started.error());
             return fail("pwm", "start failed", started.error().code);
         }
+        applied_ = output_;
         status_.active = true;
         return true;
     }
@@ -104,13 +105,18 @@ private:
                 increment.vertical_increment, increment.horizontal_increment,
                 controller_.get_stability(), config_.max_delta_us));
 
-        if (const auto written = pwm_.write(output_); !written) {
-            record_error(written.error());
-            return fail("pwm", "write failed", written.error().code);
+        /* 只有实际变化才写 HAL：每周期无条件写会把 4 个通道的寄存器写满 333 Hz，
+         * 而控制量在目标稳定时几乎不变。 */
+        if (output_ != applied_) {
+            if (const auto written = pwm_.write(output_); !written) {
+                record_error(written.error());
+                return fail("pwm", "write failed", written.error().code);
+            }
+            applied_ = output_;
+            for (std::size_t i = 0; i < output_.size(); ++i)
+                status_.pulse_us[i] = output_[i];
+            ++status_.writes;
         }
-        for (std::size_t i = 0; i < output_.size(); ++i)
-            status_.pulse_us[i] = output_[i];
-        ++status_.writes;
         return true;
     }
 
@@ -137,7 +143,7 @@ private:
     Preditor predictor_;
     Pose pose_state_;
     PoseControl controller_;
-    pwm::Pulses output_{};
+    pwm::Pulses output_{}, applied_{};
 };
 
 std::unique_ptr<wire::Component> create_servo(

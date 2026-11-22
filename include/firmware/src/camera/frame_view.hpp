@@ -6,63 +6,51 @@
 #include <span>
 
 namespace dart::camera {
-enum class FrameFlag : std::uint32_t {
-    kSourcePtsUnvalidated = 1U,
-};
 
-/* Pixel layouts a backend may deliver. Consumers check the format they accept
- * instead of guessing from the buffer size.
- *  kY8:     one 8-bit grayscale byte per pixel.
- *  kRgb565: one 16-bit little-endian word per pixel, R in bits 15..11,
- *           G in 10..5, B in 4..0 (the CanMV/OpenMV in-memory layout).
+/* 一帧的像素布局。相机对外只交付 kRgb565；kRgb888 只用于后端内部的
+ * 原始帧（ISP 通道输出）描述，kY8 由消费者在工作区里自行产生。
  */
 enum class PixelFormat : std::uint8_t {
     kY8 = 0,
     kRgb565 = 1,
+    kRgb888 = 2,
 };
 
 constexpr std::uint32_t bytes_per_pixel(PixelFormat format) noexcept {
-    return format == PixelFormat::kRgb565 ? 2U : 1U;
+    return format == PixelFormat::kRgb565 ? 2U : (format == PixelFormat::kRgb888 ? 3U : 1U);
 }
 
+/* 只读帧视图。stride 是**真实**行跨度：ISP 和 2D 引擎都会按对齐填充行尾，
+ * 所以它可能大于 width * bytes_per_pixel(format)。消费者不得假设密集存储。
+ *
+ * 视图本身不拥有像素：像素由相机池中的一块持有，有效期等于其 FrameLease。
+ */
 class FrameView {
 public:
-    /* Read-only pixels in `format`. Rows may contain padding: stride is in
-     * bytes and covers at least width * bytes_per_pixel(format). The span is
-     * valid only while its FrameLease is held; consumers must not retain a
-     * bare view.
-     */
     std::span<const std::byte> pixels{};
     std::uint32_t width = 0;
     std::uint32_t height = 0;
-    std::uint32_t stride = 0;
-    PixelFormat format = PixelFormat::kY8;
-    std::uint64_t source_pts = 0; // Unmodified backend timestamp; not an exposure time.
-    /* Frame identity: the lease token, stamped when a slot is reserved. Later
-     * stages need it to name evidence, to correlate a detection result with the
-     * frame that produced it, and to spot gaps. A gap means that acquisition
-     * attempt produced no frame (E_NO_FRAME); a drop for lack of capacity
-     * consumes nothing, because the driver is never touched.
-     */
+    std::uint32_t stride = 0; /* 字节，含对齐填充 */
+    PixelFormat format = PixelFormat::kRgb565;
+    /* 帧身份：池槽的单调计数。缺口说明该次取帧没有拿到帧，可据此发现丢帧。 */
     std::uint64_t sequence = 0;
+    std::uint64_t source_pts = 0; /* SDK 原始值；timebase 未标定 */
     bool source_pts_timebase_validated = false;
-    /* Receipt time on the host's monotonic clock. The source PTS flag does not
-     * establish a conversion to this clock or synchronization with the IMU.
-     */
+    /* 本机单调时钟的接收时刻，不是曝光时刻。 */
     std::chrono::microseconds received{};
 
     std::uint32_t row_bytes() const noexcept { return width * bytes_per_pixel(format); }
 
-    // Geometry and buffer agree: every row of every pixel lies inside `pixels`.
+    /* 几何与缓冲一致：每一行的每个像素都落在 pixels 内。 */
     bool valid() const noexcept {
         if (width == 0 || height == 0 || pixels.data() == nullptr)
             return false;
-        const std::uint64_t row = static_cast<std::uint64_t>(width) * bytes_per_pixel(format);
+        const std::uint64_t row = static_cast<std::uint64_t>(row_bytes());
         return stride >= row
             && static_cast<std::uint64_t>(height - 1U) * stride + row <= pixels.size();
     }
 
-    // Callers check valid() once per frame; row() itself does no bounds check.
+    /* 每帧检查一次 valid() 之后使用；row() 本身不做越界检查。 */
     const std::byte* row(std::uint32_t y) const noexcept {
         return pixels.data() + static_cast<std::size_t>(y) * stride;
     }

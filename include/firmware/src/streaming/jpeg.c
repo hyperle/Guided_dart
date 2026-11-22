@@ -41,7 +41,7 @@ static void build_codes(dart_jpeg_code_t* table, const uint8_t* counts, const ui
 
 dart_status_t dart_jpeg_init(dart_jpeg_encoder_t* encoder, uint32_t quality) {
     if (encoder == NULL || quality < 1 || quality > 100)
-        return DART_STATUS_INVALID_ARGUMENT;
+        return DART_E_ARGUMENT;
     memset(encoder, 0, sizeof(*encoder));
     const uint32_t scale = quality < 50 ? 5000 / quality : 200 - 2 * quality;
     for (unsigned i = 0; i < 64; ++i) {
@@ -55,7 +55,7 @@ dart_status_t dart_jpeg_init(dart_jpeg_encoder_t* encoder, uint32_t quality) {
     build_codes(encoder->dc, dc_counts, dc_symbols);
     build_codes(encoder->ac, ac_counts, ac_symbols);
     encoder->initialized = 1;
-    return DART_STATUS_OK;
+    return DART_OK;
 }
 
 typedef struct writer {
@@ -177,13 +177,13 @@ dart_status_t dart_jpeg_encode(
     uint32_t height, uint32_t stride, uint32_t output_width, uint32_t output_height,
     uint8_t* output, size_t capacity, size_t* written) {
     if (written == NULL)
-        return DART_STATUS_INVALID_ARGUMENT;
+        return DART_E_ARGUMENT;
     *written = 0;
     if (encoder == NULL || !encoder->initialized || pixels == NULL || output == NULL || width == 0
         || height == 0 || stride < width || output_width == 0 || output_height == 0
         || output_width > width || output_height > height || output_width > 65535
         || output_height > 65535 || (uint64_t)(height - 1) * stride + width > pixels_size)
-        return DART_STATUS_INVALID_ARGUMENT;
+        return DART_E_ARGUMENT;
     writer_t out = {.output = output, .capacity = capacity};
     marker(&out, 0xd8);
     marker(&out, 0xdb);
@@ -220,7 +220,7 @@ dart_status_t dart_jpeg_encode(
         bits(&out, (1U << (8 - out.count)) - 1, 8 - out.count);
     marker(&out, 0xd9);
     if (out.overflow)
-        return DART_STATUS_OUT_OF_RANGE;
+        return DART_E_ARGUMENT;
     *written = out.used;
-    return DART_STATUS_OK;
+    return DART_OK;
 }

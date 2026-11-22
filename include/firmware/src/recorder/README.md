@@ -1,7 +1,7 @@
 # 录像 / 图像证据
 
-`src/recorder/recorder.cpp` 定义唯一执行终端 `Recorder : executor::Component`。
-它接收识别完成的 `FrameLease`，由独立的 `executor::Tunner` 驱动；参数解析、
+`src/recorder/recorder.cpp` 定义唯一执行终端（一个 `wire::Component`）。
+它接收识别完成的 `FrameLease`，由组件自带的 worker 线程驱动；参数解析、
 录像启停与编码由该组件组织，`BufferedStorage` 的独立写线程消费有界输出缓冲，
 串行写图像与元数据。业务层不包含 K230、MPP 或 VENC 头文件。
 识别侧通过 `FrameChannel::try_submit()` 移交租约，忙时立即返回，不复制整帧或等待文件 I/O。
@@ -9,19 +9,19 @@
 此目录保留共享配置、错误、格式/解码、编码算法和文件系统适配方法；下层不依赖业务层。
 
 当前 `dart_app` 接收相机层保留亮度的灰度 Y8，默认 PGM 与可选 PNG 都原样保留
-8 位灰度。显式选择 `--rec-format dbv|pbm` 时，录像器按 `--threshold` 生成二值副本，
+8 位灰度。`Config::image_format` 为 dbv/pbm 时，录像器按 `Config::pbm_threshold` 生成二值副本，
 该副本不反馈给识别器，也无法在回放时恢复灰度。DBV 的无损指打包后的二值位图。
 灰度 PGM 在 640×480 下每帧约 307 KB，60 FPS 时约 18.4 MB/s，500 MB 上限约容纳
-27 秒；实际保存速度与时长取决于输入和写盘。启动清单使用 `--rec-fps 30 --rec-format pngs`，
+27 秒；实际保存速度与时长取决于输入和写盘。本次构建用 `Config::fps = 30`、`Config::image_format = kPngStream`，
 减少写盘带宽和逐帧建文件开销。PNG 保留全部灰度值，使用 Up 行滤波与 `Z_RLE` 快速压缩。
 本次移植参考远程 `uart-rt-log` 的 `1bd15cfce`、`606b58423`、`b320f32f6`，按当前头文件/源码结构编译。
 
 ## 类与消费方式
 
 包含 `src/recorder/record.hpp`、`src/recorder/frame_channel.hpp`，链接
-`dart_recording`（别名 `dart_recorder`）。创建时传入 `Component::Spec`、录像配置、
-通道、状态及可选 `WriteControl`，通过 `RecorderFactory::create()` 取得组件，
-交给 `executor::Tunner` 独立执行。目录字符串、通道、状态和写控制须覆盖执行期。
+`dart_recording`（别名 `dart_recorder`）。经由 `dart::component::create_recorder(
+config, status, &writes, errors)` 取得 `RecorderInstance`（组件 + 下游 `FrameOfferPort`），
+组件即 `wire::Component`，自带 worker 线程。目录字符串、通道、状态和写控制须覆盖执行期。
 
 | 文件 | 职责 |
 |---|---|
@@ -32,9 +32,8 @@
 | `src/recorder/buffered_storage.hpp/.cpp` | 固定容量输出队列、独立文件写线程、成功写入事件与关闭排空 |
 | `src/recorder/storage.hpp` | `Storage` 持有会话和文件适配类；不创建线程 |
 
-`initializing()` 准备通道与编码工作区；`capture_inputs()` 处理写请求、会话并取得帧；
-`update()` 检查有效期及缓冲容量后编码；`publish_outputs()` 将输出复制到独立缓冲并完成归还；
-`shutingdowm()` 关闭接收、处理在途帧，等待后台排空后关闭文件。
+`on_initialize()` 准备通道与编码工作区；`on_step()` 每拍处理写请求、会话、取帧、有效期与
+缓冲容量检查、编码和提交；`stop()` 关闭接收、处理在途帧，等待后台排空后关闭文件。
 下层 `recorder/storage.hpp` 封装 POSIX 文件调用，`recorder/encoding/encoders.hpp` 封装编码算法。
 文件写线程串行写图像与元数据；磁盘停顿由有界输出缓冲吸收，满时拒收新帧。
 
@@ -52,7 +51,7 @@ const auto decision = frames.try_submit(std::move(lease));
 将原图行复制到紧凑输出槽后归还，其他格式先编码再复制结果。写线程只访问槽位拥有的字节，
 不持有相机租约。这里的零拷贝仅指识别到录像的租约交接。
 
-`Config::queue_slots` / `--rec-queue N` 设置输出槽数，默认 32，范围 1..64，
+`Config::queue_slots` 设置输出槽数（默认 32，范围 1..64），
 包括当前正在写入的槽。每槽按编码器声明的最大输出大小预分配，运行中不扩容；
 640×480 H.264 每槽最多 679,936 字节，32 槽约 20.75 MiB，另计编码工作区和文件缓冲。
 32 槽在 30 FPS 下约覆盖 1.07 秒输入，只吸收短时抖动，不提高持续写盘吞吐。
@@ -72,7 +71,7 @@ CSV 记 `buffer_full`，累计到 `Stats::buffer_dropped`；拒收同时累计 `
 未及时消费而满时丢新事件并累计 `session_events_dropped()`，不影响图像写入。
 
 `Config::fps` 是目标录像帧率，默认 `60` 表示每秒选取 60 帧，与采集帧率独立。
-`dart_app --rec-fps N` 把它注入 Recorder；未指定时沿用 `Config::fps` 的默认值。
+`Config::fps` 默认 60；`dart_app` 不注入、不改写，装配层直接使用默认值。
 原 `sample_every_n` / `--rec-every` 已由这个参数替代。
 采样使用 `FrameView::received` 的单调微秒时间，每个 `1/fps` 时间区间最多选一帧，
 不依赖未经验证的源 PTS。时间区间先于队列检查，采集停顿或队列忙后不突发补帧，
@@ -82,7 +81,7 @@ CSV 记 `buffer_full`，累计到 `Stats::buffer_dropped`；拒收同时累计 `
 槽满或队列锁正被占用都立即返回 `kBusy`，不等待，计数器
 `Stats::busy` 增加。
 
-`Config::frame_timeout` / `--rec-timeout-ms N` 设置输入帧等待编码的超时毫秒数，范围为 0..60000。
+`Config::frame_timeout` 设置输入帧等待编码的超时，范围为 0..60 s。
 默认 0 表示一个目标帧周期，60 FPS 时为 16,667 µs；超时从租约移交时刻开始计算，
 不使用源 PTS，也不要求输入时间戳与写线程具有相同起点。过期帧记为 CSV `timed_out`，
 累计到 `Stats::timed_out` 和应用日志的 `rec_timed_out`。超时只决定是否开始编码；
@@ -103,7 +102,7 @@ CSV 记 `buffer_full`，累计到 `Stats::buffer_dropped`；拒收同时累计 `
 每次 `start()` 创建 `output_directory/rec_NNNN/`：
 
 `Config::keep_sessions` 为 0 时保留全部轮次；大于 0 时在新建轮次前清理最旧的
-`rec_NNNN`，将新轮次计入保留数量。开机清单使用 `--rec-keep 0 --rec-fps 30 --rec-format pngs`，
+`rec_NNNN`，将新轮次计入保留数量。本次构建使用 `keep_sessions = 0`、`fps = 30`、`image_format = kPngStream`，
 每次复位后保留之前的目录；不设 90 秒时限，也不自动重启续录。
 清理只处理录像器自己的文件名（兼容旧版逐帧文件），遇到未知文件停止
 并报错；`last_system_error()` 和 `last_error_path()` 给出系统错误及失败路径。
@@ -113,10 +112,10 @@ img/recording.pgm
 logs/frames.csv
 ```
 
-`dart_app` 默认使用 `--rec-format pgm`，启动清单显式选择 `pngs`。PGM/DBV/PBM/PNGS 每轮只有一个图像文件，
+`recorder::Config::image_format` 默认为 `kPgm`；`dart_app` 不改写。PGM/DBV/PBM/PNGS 每轮只有一个图像文件，
 直到每轮 500 MB 上限或显式停止后关闭；不额外创建细碎分段，避免 FAT 簇分配浪费。
 本固件 MTP 无法读取仍被写入器打开的文件，应在停止录像后拷贝。
-显式 `--rec-format png|pngs|dbv|pbm` 可切换格式；PNG 仍使用分组的独立帧文件。
+改动 `Config::image_format` 可切换格式；PNG 仍使用分组的独立帧文件。
 `.script/player records/rec_NNNN` 自动识别全部格式，支持逐帧还原及导出 PNG。
 
 `pngs` 保存 `img/recording.pngs`：16 字节 little-endian 头为 `DPNG`、`uint16` 版本 1、

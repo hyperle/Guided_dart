@@ -48,7 +48,7 @@ L1  BSP/HAL/MPP（厂商 C）
 
 - C 数据面使用 C11；状态码和输出参数按实际模块的 C ABI 定义。
 - C++ 使用 C++23；需要携带失败原因时使用模块自身的错误类型和 `std::expected`。
-  当前相机使用定长 `CameraError`，检测、录像等有各自错误类型；不强制引入旧计划中的统一 `DartError` 或多态错误指针。
+  相机与其他下层模块共用 `include/firmware/include/status.h` 的站点码，C++ 侧各模块用 `{ code, native }` 两字段值类型（如 `camera::Status`）；不引入统一的多态错误指针。
 - 热循环中的“没有目标”是正常结果，用枚举/`bool` 表达，不伪装成错误。
 - 叶子函数只返回错误，不重复打印；能决定恢复动作的边界统一记录一次结构化错误。
 - 初始化失败拆成 `create/init/start`，不在构造函数中打印、退出或抛异常。
@@ -67,50 +67,50 @@ L1  BSP/HAL/MPP（厂商 C）
 [librmcs 的设备扫描器](https://github.com/Alliance-Algorithm/librmcs/blob/47313cea064750c8fc42c822083ebe9df7179dbd/host/src/transport/usb/device_scanner.hpp)
 将扫描结果和诊断类型收在实现内部的组织方式。这里借鉴职责边界，不引入其框架依赖。
 
-实际布局（2026-10 更新）：`src/` 全部是 L4 调用与策略层，二级目录按功能划分。
+实际布局：`src/` 全部是 L4 调用与策略层，二级目录按功能划分。
 下层接口与实现统一位于 `include/firmware/src/`；库目标由 `include/CMakeLists.txt`
 声明，业务目标由 `src/CMakeLists.txt` 声明。下层库不得反向包含 `src/`。
 
 ```
 src/                        L4 调用、编排与策略
-  dart_entry.cpp            唯一入口，将板级工厂注入启动流程
-  startup/                  参数、服务组装、故障隔离与运行顺序
-  vision/                   采集生命周期、识别与帧分发
-  recording/                录像配置、启停决策与租约排空
-  diagnostics/              相机错误字段与检测 CSV 字段映射
+  app/                      进程入口 main.cpp（编译期装配）
+                            config.hpp 装配开关/路径/运行时长/板级接线，
+                            recording_trigger 自动录像、frame_router 帧转交策略
   detector/                 连通域、灯、装甲板与 ROI
-include/firmware/src/    下层公开接口与实现库
-  camera/                   相机帧类型、接口与 ACL/C 数据面
+  control/                  姿态预测与四路舵面输出
+  recorder/                 录像组件（队列、编码、写盘）
+  streaming/                灰度 JPEG 回传组件
+  component.hpp             组件工厂声明
+  launcher/                 开机跳板（C11）与 startup.list 母版
+include/firmware/src/     下层公开接口与实现库
+  camera/                   帧契约、交付池与 K230 相机 ACL
   imu/、spi/                IMU 抽象、估计器与硬件适配
+  pwm/                      四路 PWM 接口与 K230 输出
+  recorder/                 编解码格式与存储适配（encoding/、storage/）
+  streaming/                有界灰度复制、C11 JPEG、上传线程与 SDIO ACL
   board/                    具体设备工厂和板级初始化
-  system/                   时钟、停止信号与 launcher 退出标记
-  logging/、storage/        日志、通用 CSV 写入与目录操作
-  streaming/                有界灰度复制、C11 JPEG、压缩/上传线程与 SDIO ACL
-  recorder/                 录像服务：图像队列、相机租约与生命周期
-    async/                  元数据有界队列与写线程
-    encoding/               内存 PNG 编码
-    storage/                轮次保留、空间预算、图片与事件文件
-runtime/
-  launcher/                 平台无关 C11 自启器 + startup.list 母版
-  imu/                      现有独立采样服务（采样与诊断行为）
+  system/、logging/、storage/  时钟/停止信号/写暂停、日志、目录操作
+  wire/                     组件契约（Component、ErrorHandler、blackboard、latest_slot）
+  其余目录                  按外设/工具细分，以实际文件为准
 cmake/                      交叉工具链配置（链接脚本取 SDK 的 libs/mk/link.lds）
-.script/                    构建、部署、清理与回归检查
-docs/                       设计、标定、调试和验收契约
+.script/                    构建、部署、清理与写入控制
+docs/                       设计、调试与验收
+tools/                      主机侧工具与探针（独立构建）
 ```
 
 L4 通过公开接口调用下层实现，不包含 SDK 或 POSIX 实现头文件。
-`startup/` 组织组件的运行顺序；`vision/` 决定帧的流向；`recording/` 决定录像何时启停；
-`diagnostics/` 定义业务字段。线程、缓冲、文件同步和设备寄存器不属于这些调用模块。
+`app/main.cpp` 组织组件的运行顺序；`app/frame_router.hpp` 决定帧的流向；
+`recorder/` 决定录像何时启停；`app/recording_trigger.hpp` 承载自动录像策略。
+线程、缓冲、文件同步和设备寄存器不属于这些调用模块。
 参数帮助文本和参数错误的标准输出属于 CLI 交互，保留在参数解析模块。
 
 检测器通过相机的只读帧类型头文件获取帧数据契约，不链接相机 ACL 或 K230 后端。
-C++ 按需使用 `.hpp` 声明和 `.cpp` 实现，普通实现独立编译并参与链接；不要求头文件与源文件一一配对。入口只连接 `board/` 提供的工厂与
-`startup/` 调用流程，具体初始化由下层板级适配器完成。
+C++ 按需使用 `.hpp` 声明和 `.cpp` 实现，普通实现独立编译并参与链接；不要求头文件与源文件一一配对。入口只连接 `board/` 提供的工厂，具体初始化由下层板级适配器完成。
 IMU 采样和后续控制任务按各自频率运行，不随相机逐帧循环调度。
-launcher 负责进程监督，L4 启动流程负责进程内部的组件编排。
+launcher 负责进程级拉起与监督，`main.cpp` 负责进程内部的组件编排。
 
-启动链路的完整设计（清单语义、所有权、日志布局、v1 教训）见
-[`LAUNCHER_DESIGN.md`](LAUNCHER_DESIGN.md)。
+启动链路（清单语义、单实例锁、日志布局）见
+[`src/launcher/README.md`](../src/launcher/README.md)。
 
 目前不要因为目录在文档中出现就创建空壳文件；实现任务应先选择一个垂直切片，补齐接口、CMake、日志和验证，再进入下一个模块。应用之间不得共享可变全局状态。
 

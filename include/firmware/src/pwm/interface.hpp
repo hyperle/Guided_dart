@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -17,7 +18,14 @@ struct Error {
     int code = 0;
 };
 
-bool valid_pulses(const Pulses& pulses) noexcept;
+inline bool valid_pulses(const Pulses& pulses) noexcept {
+    for (const auto pulse : pulses) {
+        const double ns = static_cast<double>(pulse) * 1000.0;
+        if (!std::isfinite(ns) || ns < 1.0 || ns > kPeriodNs)
+            return false;
+    }
+    return true;
+}
 
 class IPwm {
 public:

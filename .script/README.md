@@ -9,7 +9,7 @@
 | `build-rtos` | 交叉编译板端可执行文件 | `-r`（清 build-cross 重编）/ `--host`（host 编译检查）/ `launcher` / `dart_app` / `pwm_swing` / `imu_raw_probe` |
 | `deploy-rtos` | 把产物上板到 `/sdcard/app/` | `launcher` / `dart_app` / `pwm_swing` / `imu_raw_probe` / `list`（只推清单）；可加 `--keep-logs` |
 | `clean-rtos-data` | 设置暂停后清除两个分区上的空闲日志与录像，跳过写入中的项 | `--dry-run` / `--keep-paused` / `logs` / `records` |
-| `stream-rtos` | 运行时关闭/恢复回传编码和 Wi-Fi 发送，不等待板端应答 | `off` 暂停 / `on` 解除暂停；仅 `--wifi on` 启动的应用会恢复 |
+| `stream-rtos` | 运行时关闭/恢复回传编码和 Wi-Fi 发送，不等待板端应答 | `off` 暂停 / `on` 解除暂停；仅编译期启用回传（`config::kEnableWifi`）的应用会恢复 |
 | `write-rtos` | 暂停或恢复录像与日志写入，不等待板端应答 | `off` 暂停 / `on` 解除暂停 |
 | `clean-rtos` | 清除板端内容（**保留目录本身**；固件自带的 `examples/` 默认不动） | `launcher` / `dart_app` / `list` / `logs` / `records` / `examples` |
 
@@ -20,7 +20,7 @@
 也不控制本地录像、日志或其他任务。共享网卡关联保留，避免断开其他使用者。
 
 清理不等待板端停写应答；成功后释放本次暂停，有跳过项或失败时保持暂停。
-处理完成后可运行 `write-rtos on` 恢复。详见 [写入控制](../runtime/WRITE_CONTROL.md)。
+处理完成后可运行 `write-rtos on` 恢复。详见 [写入控制](../docs/WRITE_CONTROL.md)。
 
 要让上面这些名字能**直接敲**（不带 `./`、不带路径），先跑一次 `install-rtos`：
 
@@ -47,8 +47,9 @@ deploy-rtos pwm_swing
 接线、333 Hz / 1420～1620 µs 参数和波形验收见
 [`pwm_swing` 说明](../tools/pwm_swing/README.md)。
 
-当前启动清单为 `dart_app` 完整视觉控制：识别、全图坐标、两轴映射与四路 PWM，
-启用录像，IMU 和 Wi-Fi 关闭。零点、方向、增益和增量限幅以清单参数为准，说明见 [舵机控制说明](../src/control/README.md)。
+开机清单只有一行 `/sdcard/app/dart_app`，不携带任何参数：组件集合、接线和参数都在
+编译期确定（见 [`src/app/main.cpp`](../src/app/main.cpp) 与各 `Config` 类型），
+自启路径不向应用传 argv。清单语法与单实例锁见 [`src/launcher/README.md`](../src/launcher/README.md)。
 
 ```bash
 build-rtos dart_app
@@ -56,17 +57,16 @@ build-rtos launcher
 deploy-rtos dart_app
 deploy-rtos launcher
 deploy-rtos list
-# 重启后由 launcher 加载 startup_final.list。
+# 重启后由 launcher 读取 startup_final.list 并拉起其中的唯一 payload。
 ```
 
 坐标写入 `/data/app/records/detection.csv`，实际下发脉宽在
 `/data/app/logs/dart_app.log` 的 `module=servo` 状态行。
-IMU 直读程序仅保留为手动测试，读取命令及波形见 [IMU 测试说明](../runtime/imu/README.md)。
+IMU 直读程序仅保留为手动测试，说明见 [`tools/probes/README.md`](../tools/probes/README.md)。
 
-固件的开机命令必须实际指向 launcher。若仍为 `/sdcard/micropython &`，
-仅部署 `app/launcher` 不会启动应用；本轮用原生 launcher ELF 补到该旧入口，
-断电重上电后核对 `launcher.log` 和 `dart_app.log`，详见
-[旧固件入口说明](../runtime/launcher/README.md#保留旧固件自启路径的原生入口)。
+固件的开机命令必须实际指向 launcher（`CONFIG_RTT_AUTO_EXEC_CMD` 板端绝对路径）。
+只部署 `app/launcher` 不会改变固件里已经编译进去的启动路径；以断电重上电后的
+`launcher.log`、`dart_app.log` 为准。
 
 需要指定其它板子时，可通过环境变量或 `.script/board.env` 配置：
 

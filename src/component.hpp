@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <memory>
 
-#include "camera/frame_view.hpp"
+#include "camera/interface.hpp"
 #include "pwm/interface.hpp"
 #include "recorder/config.hpp"
 #include "src/detector/detect.hpp"
@@ -15,7 +15,6 @@
 #include "system/write_control.hpp"
 #include "wire/blackboard.hpp"
 #include "wire/component.hpp"
-#include "wire/frames.hpp"
 
 // Entry-facing component surface. Factories are declared here once instead of
 // giving every component its own header; the component classes stay private to
@@ -60,23 +59,37 @@ struct DetectorStatus {
 using ResultObserver = void (*)(void* context, const camera::FrameView& view,
                                 const detection::DetectResult* result) noexcept;
 
-std::unique_ptr<wire::Component> create_detector(
-    const detection::Detect::Config& config, wire::FrameSource& frames,
+/* 组件的两部分：执行骨架与它的下游接收端口。router 只拿端口，不碰组件。 */
+struct RecorderInstance {
+    std::unique_ptr<wire::Component> component{};
+    camera::FrameOfferPort* port = nullptr;
+};
+struct StreamingInstance {
+    std::unique_ptr<wire::Component> component{};
+    camera::FrameOfferPort* port = nullptr;
+};
+struct DetectorInstance {
+    std::unique_ptr<wire::Component> component{};
+    camera::FrameConsumer* consumer = nullptr;
+};
+
+/* detector 是帧的必经环节：它持有唯一的消费端口，处理完把帧交给 release 端口。 */
+DetectorInstance create_detector(
+    const detection::Detect::Config& config, camera::FrameReleasePort& release,
     wire::TargetSink& target, DetectorStatus& status, wire::ErrorHandler& errors,
     ResultObserver observer = nullptr, void* observer_context = nullptr) noexcept;
 
-std::unique_ptr<wire::Component> create_recorder(
-    const recorder::Config& config, wire::FrameSource& frames,
-    recorder::RecorderStatus& status, platform::WriteControl* writes,
-    wire::ErrorHandler& errors) noexcept;
+RecorderInstance create_recorder(
+    const recorder::Config& config, recorder::RecorderStatus& status,
+    platform::WriteControl* writes, wire::ErrorHandler& errors) noexcept;
 
 std::unique_ptr<wire::Component> create_servo(
     const ServoConfig& config, wire::PoseSource& pose, wire::TargetSource& target,
     pwm::IPwm& pwm_device, ServoStatus& status, wire::ErrorHandler& errors) noexcept;
 
-std::unique_ptr<wire::Component> create_streaming(
+StreamingInstance create_streaming(
     const char* config_path, const char* pause_path, std::uint32_t width,
     std::uint32_t height, streaming::TransportFactory transport,
-    wire::FrameSource& frames, wire::ErrorHandler& errors) noexcept;
+    wire::ErrorHandler& errors) noexcept;
 
 } // namespace dart::component

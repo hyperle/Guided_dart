@@ -1,7 +1,7 @@
 # 板端调试手册（v2 工作流）
 
 状态：可执行的调试手册。当前仓库已有可部署 ELF（`launcher`、`dart_app`）与
-构建/部署脚本，启动链路见 [`runtime/launcher/README.md`](../runtime/launcher/README.md)。
+构建/部署脚本，启动链路见 [`src/launcher/README.md`](../src/launcher/README.md)。
 **板端尚未验证**：凡本文档中的板端结论都必须以真实串口日志与样本为准。
 
 这份手册服务于“用户态业务程序”的板端验证，不调试固件本身。每次试验记录 Git commit、应用名、参数版本、板端固件版本、工具链、日志目录和原始样本。
@@ -10,14 +10,14 @@
 
 部署前必须满足：
 
-- 业务入口位于 `runtime/dart_entry.cpp`，应用装配位于 `runtime/application.cpp`，
-  检测、控制、录像组件位于 `src/{detector,control,recorder}/`，分别由 runtime 和 src 的 CMake 声明；
+- 业务入口与装配位于 `src/app/main.cpp`，组件工厂在 `src/component.hpp`；
+  检测、控制、录像、推流组件位于 `src/{detector,control,recorder,streaming}/`；
 - `bash .script/build-rtos <目标名>` 能生成 ELF；
 - 交叉构建、链接脚本（SDK `link.lds`）和 SDK 依赖明确；
 - 版本化参数和日志 schema 已写入应用配置；
-- 板端有安全的停止/回收路径（`--seconds` 或 SIGINT/SIGTERM，退出逐 step 留日志）。
+- 板端有安全的停止/回收路径（`config::kRunSeconds` 或 SIGINT/SIGTERM，退出逐 step 留日志）。
 
-当前可直接部署的两个目标：`launcher`（进程启动与监督）、`dart_app`（业务应用，当前接入采集、识别和录像）。
+当前可直接部署的两个目标：`launcher`（进程级拉起、console 落盘与单实例锁）、`dart_app`（业务应用：采集、识别、控制、录像、推流）。
 板端 msh 里的第一步永远是 `/sdcard/app/launcher -t`（只校验清单，不启动进程）。
 
 ## 1. 排查顺序
@@ -48,8 +48,8 @@ bash .script/deploy-rtos
 ```
 
 部署清单至少包含 ELF、应用参数、日志配置和 schema 版本。不要把固件镜像、BSP 或 SDK
-输出目录提交进业务仓库。首次验证建议带有界运行时长（`--seconds`）和禁用录像的开关
-（`--record off`）。板端第一次接触新配置时，先 `/sdcard/app/launcher -t` 校验清单。
+输出目录提交进业务仓库。首次验证建议带 `config::kRunSeconds` 有界运行；组件开关是编译期常量，要改录像/推流等
+得改 `src/app/config.hpp` 后重编。板端第一次接触新配置时，先 `/sdcard/app/launcher -t` 校验清单。
 
 ## 3. 日志契约
 
@@ -70,8 +70,8 @@ bash .script/deploy-rtos
 默认只写文件。前台运行时显式打开后台控制台镜像：
 
 ```text
-msh> /sdcard/app/dart_app --seconds 30 --record off --pwm off --log-console on
-msh> /sdcard/app/dart_app --seconds 30 --record off --pwm off --log off --log-console on
+msh> /sdcard/app/dart_app
+# 想有界运行/镜像串口：改 config::kRunSeconds / kLogConsole 后重编部署
 ```
 
 第二条只输出控制台。镜像写到 stderr，即当前固件提供的控制台设备；通过 launcher 启动时，

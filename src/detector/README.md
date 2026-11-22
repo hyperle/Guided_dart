@@ -40,7 +40,7 @@ track.Reset();                                       // 重启图像源后清除
 参数键与 Python `DETECTOR_CONFIG` 相同；颜色阈值写作
 `color.<green|red|blue>.<l_min|l_max|a_min|a_max|b_min|b_max>`（对应 CanMV 的
 `(L0, L1, a0, a1, b0, b1)`），参与识别的颜色用掩码 `light.colors` / `armor.colors`
-（1 绿、2 红、4 蓝；默认灯为绿，装甲板为三色）。运行时通过 `dart_app --detect KEY=VALUE` 传入。
+（1 绿、2 红、4 蓝；默认灯为绿，装甲板为三色）。参数是 `Detect::Config` 的字段（编译期），装配层不覆盖。
 
 ## 测量
 

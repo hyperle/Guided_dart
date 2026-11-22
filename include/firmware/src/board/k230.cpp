@@ -17,7 +17,6 @@
 #ifdef DART_APP_WIFI_K230
 # include "streaming/k230/transport.hpp"
 #endif
-#include "camera/k230/camera.hpp"
 #include "logging/logger.hpp"
 #include "streaming/interface.hpp"
 
@@ -48,14 +47,6 @@ std::expected<std::unique_ptr<pwm::IPwm>, pwm::Error> create_pwm() noexcept {
 #else
     return std::unexpected(pwm::Error{"backend_unavailable", -1, -1});
 #endif
-}
-
-std::expected<std::unique_ptr<camera::ICamera>, camera::CameraError>
-    create_camera(const dart::camera::k230::Camera<4>::Config& config) noexcept {
-    auto created = camera::k230::Camera<4>::create(config);
-    if (!created)
-        return std::unexpected(created.error());
-    return std::unique_ptr<camera::ICamera>{std::move(created.value())};
 }
 
 std::unique_ptr<imu::IImu> create_imu_device(

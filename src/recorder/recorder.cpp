@@ -14,19 +14,18 @@
 
 namespace dart::component {
 
-class Recorder final : public wire::Component, public wire::FrameSink {
+class Recorder final : public wire::Component, public camera::FrameOfferPort {
 public:
-    Recorder(const recorder::Config& config, wire::FrameSource& frames,
-             recorder::RecorderStatus& status, platform::WriteControl* writes,
-             wire::ErrorHandler& errors) noexcept
-        : wire::Component("recorder", 240.0, errors), settings_(config), frames_(frames),
-          channel_(), status_(status), writes_(writes), record_(config), encoder_(config),
+    Recorder(const recorder::Config& config, recorder::RecorderStatus& status,
+             platform::WriteControl* writes, wire::ErrorHandler& errors) noexcept
+        : wire::Component("recorder", 240.0, errors), settings_(config), channel_(),
+          status_(status), writes_(writes), record_(config), encoder_(config),
           storage_(config, channel_, status, writes) {}
 
     ~Recorder() override { stop(); }
 
-    void on_frame(const wire::FrameHandle& handle) noexcept override {
-        channel_.offer(handle);
+    bool try_offer(camera::FrameLease&& lease) noexcept override {
+        return channel_.offer(std::move(lease));
     }
 
 private:
@@ -35,8 +34,6 @@ private:
         if (!channel_.prepare(settings_, status_) || !encoder_.prepare()
             || !storage_.prepare(area, encoder_.max_output_bytes()))
             return fail("prepare", "recorder prepare failed", 0);
-        if (!subscription_.activate(frames_, *this))
-            return fail("subscribe", "frame subscription failed", 0);
         return true;
     }
 
@@ -81,7 +78,7 @@ private:
         }
         // Encoded formats no longer read the camera pixels during storage I/O.
         if (!output_.borrowed_input)
-            frame_.handle.reset();
+            frame_.handle = camera::FrameLease{};
 
         bool buffered = false;
         if (output_.valid()) {
@@ -93,7 +90,7 @@ private:
                 frame_.event.decision = recorder::EventDecision::kWriteError;
             }
         }
-        frame_.handle.reset();
+        frame_.handle = camera::FrameLease{};
         if (!buffered && frame_.event.input_index != 0 && session_open_) {
             if (frame_.event.decision == recorder::EventDecision::kStopped)
                 status_.count_stopped();
@@ -111,7 +108,6 @@ private:
     }
 
     void on_shutdown() noexcept override {
-        subscription_.reset();
         channel_.close();
         close_session();
     }
@@ -162,29 +158,29 @@ private:
     }
 
     const recorder::Config& settings_;
-    wire::FrameSource& frames_;
     recorder::FrameChannel channel_;
     recorder::RecorderStatus& status_;
     platform::WriteControl* writes_;
     recorder::Record record_;
     recorder::Encoder encoder_;
     recorder::BufferedStorage storage_;
-    wire::Subscription subscription_{};
     recorder::FrameChannel::Frame frame_{};
     recorder::Encoder::Image output_{};
     bool session_open_ = false, attempted_ = false, wanted_ = false;
 };
 
-std::unique_ptr<wire::Component> create_recorder(
-    const recorder::Config& config, wire::FrameSource& frames,
-    recorder::RecorderStatus& status, platform::WriteControl* writes,
-    wire::ErrorHandler& errors) noexcept {
+RecorderInstance create_recorder(
+    const recorder::Config& config, recorder::RecorderStatus& status,
+    platform::WriteControl* writes, wire::ErrorHandler& errors) noexcept {
+    RecorderInstance instance{};
     if (recorder::Record::validate(config) != recorder::Error::kNone)
-        return {};
-    auto* component = new (std::nothrow) Recorder(config, frames, status, writes, errors);
+        return instance;
+    auto* component = new (std::nothrow) Recorder(config, status, writes, errors);
     if (component == nullptr)
-        return {};
-    return std::unique_ptr<wire::Component>{component};
+        return instance;
+    instance.port = component;
+    instance.component = std::unique_ptr<wire::Component>{component};
+    return instance;
 }
 
 } // namespace dart::component

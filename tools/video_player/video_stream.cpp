@@ -198,13 +198,11 @@ bool VideoStream::append(
     return true;
 }
 
-namespace {
-
 // sws_getCoefficients() takes an SWS_CS_* selector, not an AVColorSpace value.
 // Only 1, 4, 5 and 7 coincide, so tagged BT.2020 / YCgCo streams would otherwise
 // be converted with the SD table; untagged streams keep SWS_CS_DEFAULT (BT.601),
 // which is what this player has always shown.
-int sws_coefficients(const AVFrame& picture) {
+static int sws_coefficients(const AVFrame& picture) {
     switch (picture.colorspace) {
     case AVCOL_SPC_BT709:
         return SWS_CS_ITU709;
@@ -233,8 +231,6 @@ int sws_coefficients(const AVFrame& picture) {
 // multiple of 16) used to write past it and corrupt the heap, which surfaced as
 // black frames and aborts.
 constexpr std::size_t kRgb24TrailingBytes = 64;
-
-} // namespace
 
 struct VideoImageReader::State {
     std::shared_ptr<VideoStream> video;

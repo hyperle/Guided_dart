@@ -5,53 +5,56 @@
 
 namespace dart::component {
 
-class Detector final : public wire::Component, public wire::FrameSink {
+class Detector final : public wire::Component, public camera::FrameConsumer {
 public:
-    Detector(const detection::Detect::Config& config, wire::FrameSource& frames,
+    Detector(const detection::Detect::Config& config, camera::FrameReleasePort& release,
              wire::TargetSink& target, DetectorStatus& status, ResultObserver observer,
              void* observer_context, wire::ErrorHandler& errors) noexcept
-        : wire::Component("detector", 0.0, errors), settings_(config), frames_(frames),
+        : wire::Component("detector", 0.0, errors), settings_(config), release_(release),
           target_(target), status_(status), observer_(observer), observer_context_(observer_context),
           detect_(config),
           track_(config.light, config.armor, config.track, config.roi) {}
     ~Detector() override { stop(); }
 
-    void on_frame(const wire::FrameHandle& handle) noexcept override {
+    /* 采集线程调用：只入队，不做识别。上一帧还没取走就拒绝这一帧。 */
+    bool on_frame(camera::FrameLease&& lease) noexcept override {
         std::lock_guard lock(frame_mutex_);
-        pending_ = handle;
+        if (pending_.valid())
+            return false;
+        pending_ = std::move(lease);
         frame_ready_.notify_one();
+        return true;
     }
 
 private:
     bool on_initialize() noexcept override {
-        const auto prepared = detect_.Prepare(frames_.frame_info());
+        const auto prepared = detect_.Prepare(camera::kFrameInfo);
         if (!prepared) {
             status_.error.store(static_cast<int>(prepared.error()));
             return fail("prepare", "detector prepare failed", static_cast<int>(prepared.error()));
         }
         track_.Reset();
-        if (!subscription_.activate(frames_, *this))
-            return fail("subscribe", "frame subscription failed", 0);
         return true;
     }
 
     bool on_step() noexcept override {
-        wire::FrameHandle handle;
+        camera::FrameLease lease;
         {
             std::unique_lock lock(frame_mutex_);
             frame_ready_.wait_for(lock, kFrameWait, [this] {
                 return pending_.valid() || stopping_.load(std::memory_order_acquire);
             });
-            handle = pending_;
-            pending_.reset();
+            lease = std::move(pending_);
         }
-        if (!handle.valid())
+        if (!lease.valid())
             return true;
         ++status_.frames;
 
-        auto detected = detect_.update(handle.view(), track_);
+        auto detected = detect_.update(lease.view(), track_);
         if (!detected) {
             status_.error.store(static_cast<int>(detected.error()));
+            /* 失败也要把帧交还，否则池槽永久泄漏。 */
+            release_.release_frame(std::move(lease));
             return fail("detect", "detection failed", static_cast<int>(detected.error()));
         }
         status_.error.store(0);
@@ -65,7 +68,9 @@ private:
         target_.publish(coordinate);
         ++status_.publishes;
         if (observer_ != nullptr)
-            observer_(observer_context_, handle.view(), &*detected);
+            observer_(observer_context_, lease.view(), &*detected);
+        /* 处理完把帧交给 router：它按 recorder 优先转交，都不接收就归还池槽。 */
+        release_.release_frame(std::move(lease));
         return true;
     }
 
@@ -76,40 +81,45 @@ private:
     }
 
     void on_shutdown() noexcept override {
-        subscription_.reset();
+        camera::FrameLease pending;
         {
             std::lock_guard lock(frame_mutex_);
-            pending_.reset();
+            pending = std::move(pending_);
         }
+        /* 还在手上的帧从这里交回，避免相机停流时报"仍有租约"。 */
+        if (pending.valid())
+            release_.release_frame(std::move(pending));
         track_.Reset();
     }
 
     static constexpr std::chrono::milliseconds kFrameWait{200};
 
     detection::Detect::Config settings_;
-    wire::FrameSource& frames_;
+    camera::FrameReleasePort& release_;
     wire::TargetSink& target_;
     DetectorStatus& status_;
     ResultObserver observer_ = nullptr;
     void* observer_context_ = nullptr;
     detection::Detect detect_;
     detection::Track track_;
-    wire::Subscription subscription_{};
     std::mutex frame_mutex_;
     std::condition_variable frame_ready_;
-    wire::FrameHandle pending_{};
+    camera::FrameLease pending_{};
     std::atomic<bool> stopping_{false};
 };
 
-std::unique_ptr<wire::Component> create_detector(
-    const detection::Detect::Config& config, wire::FrameSource& frames,
+DetectorInstance create_detector(
+    const detection::Detect::Config& config, camera::FrameReleasePort& release,
     wire::TargetSink& target, DetectorStatus& status, wire::ErrorHandler& errors,
     ResultObserver observer, void* observer_context) noexcept {
+    DetectorInstance instance{};
     auto* component = new (std::nothrow) Detector(
-        config, frames, target, status, observer, observer_context, errors);
+        config, release, target, status, observer, observer_context, errors);
     if (component == nullptr)
-        return {};
-    return std::unique_ptr<wire::Component>{component};
+        return instance;
+    instance.consumer = component;
+    instance.component = std::unique_ptr<wire::Component>{component};
+    return instance;
 }
 
 } // namespace dart::component

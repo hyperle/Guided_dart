@@ -30,9 +30,9 @@
 以内、角速度低于 0.15 rad/s。
 
 运行时的独立采样与原始/积分数据日志由
-[`runtime/imu/Session`](../../../../../runtime/imu/README.md) 复用上述接口实现。
+[`imu/session.hpp`](session.hpp)、[`imu/owner.hpp`](owner.hpp) 复用上述接口实现。
 上层统一通过 Session 的 `current()` / `seed()` / `reset()` 读取和重新积分，
-与日志共用同一个估计器和 generation。`dart_app` 可通过 `--imu on` 显式启用。
+与日志共用同一个估计器和 generation。`dart_app` 通过 `config::kEnableImu` 在编译期启用。
 六轴 IMU 的偏航角靠陀螺积分，
 没有绝对航向传感器就会漂移；速度同样会受加速度计零偏和姿态误差影响。
 

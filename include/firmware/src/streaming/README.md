@@ -1,7 +1,7 @@
 # 原生 JPEG / Wi-Fi 回传
 
 `dart_app` 在识别、舵机观测之后、录像移交租约之前，将同一张 Gray8 图送到
-`Session::try_submit`。默认 `--wifi off`；用 `--wifi on --wifi-config /data/app/wifi.conf`
+`Session::try_submit`。默认 `config::kEnableWifi = false`；启用后配置路径来自 `config::kWifiConfig`
 开启。应用使用 `start_controlled`，回传管理线程负责配置加载和工作线程生命周期；
 采集线程不等待配置文件 I/O、设备初始化或回收。配置失败只关闭回传。
 
@@ -61,7 +61,7 @@ bash .script/stream-rtos off
 bash .script/stream-rtos on
 ```
 
-独立控制标记默认 `/sdcard/app/control/stream.pause`，可由 `--wifi-pause-file PATH`
+独立控制标记默认 `/sdcard/app/control/stream.pause`，由 `config::kWifiPauseFile` 决定
 修改；主机脚本随 BOARD_DIR 定位控制目录。任何现存对象或访问错误都禁止回传，
 只有 ENOENT 才允许开启。它不依赖、不修改 `WriteControl`、录像/日志开关或其他设备。
 管理线程每 50 ms 检查标记，统计与错误使用原子快照供调用层读取。
@@ -71,7 +71,7 @@ bash .script/stream-rtos on
 - `stopping`：已经关闭输入，编码/发送线程收到取消，但旧设备调用可能仍在退出。
 - `paused`：编码/发送线程已 join，套接字和像素缓冲均回收；仅保留管理线程。
 - `failed`：配置、分配或线程启动失败，工作资源已回收。失败锁存，off/on 后显式重试。
-- `stopped`：整个 Session 已结束，管理线程也已退出。`--wifi off` 不启动任何回传线程。
+- `stopped`：整个 Session 已结束，管理线程也已退出。`config::kEnableWifi = false` 时不启动任何回传线程。
 
 关闭顺序是停止接收新帧 → 取消编码/发送 → join 工作线程 → 关闭自己的 socket →
 释放像素缓冲。生命周期锁保护帧复制与回收的互斥，但采集只尝试加锁，不等待这个过程。

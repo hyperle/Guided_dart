@@ -55,4 +55,4 @@ if [[ "${for_kind}" == d ]]; then
 elif [[ -n "${for_kind}" ]]; then
     rtos_remove "${pause}"
 fi
-info "已解除回传暂停；仅当 dart_app 以 --wifi on 启动时恢复，其他组件不变。"
+info "已解除回传暂停；仅当构建启用了回传（config::kEnableWifi）时恢复，其他组件不变。"
