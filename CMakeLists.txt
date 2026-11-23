@@ -131,15 +131,19 @@ endif()
 find_package(Threads REQUIRED)
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/include")
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/src")
-add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/tools/probes")
 
-if(CMAKE_CROSSCOMPILING)
+# 开发者目标在按需重建：目录不存在时不得影响业务目标的配置与编译。
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/probes/CMakeLists.txt")
+  add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/tools/probes")
+endif()
+if(CMAKE_CROSSCOMPILING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/pwm_swing/CMakeLists.txt")
   add_subdirectory(tools/pwm_swing EXCLUDE_FROM_ALL)
 endif()
 
 include(CTest)
 option(DART_BUILD_TESTS "Build host regression tests" OFF)
-if(DART_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
+if(DART_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING
+    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
   add_subdirectory(tests)
 endif()
 

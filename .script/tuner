@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Build and run the host recording viewer. Arguments are passed through unchanged.
+# Usage: tuner [options] recording [frames.csv] [detection.csv]
+# Empty CSV arguments skip that metadata; empty files allow image-only viewing.
+set -euo pipefail
+
+# Resolve symlinks: a `tuner` shortcut on PATH may point here, and the repository
+# root must come from this script, not from the directory holding the link.
+TUNER_SCRIPT_PATH="$(readlink -f -- "${BASH_SOURCE[0]}")"
+TUNER_SCRIPT_DIR="$(cd "$(dirname "${TUNER_SCRIPT_PATH}")" && pwd)"
+TUNER_REPO_ROOT="$(cd "${TUNER_SCRIPT_DIR}/.." && pwd)"
+TUNER_BUILD_DIR="${DART_TUNER_BUILD_DIR:-${TUNER_REPO_ROOT}/build/video_tuner}"
+
+cmake -S "${TUNER_REPO_ROOT}/tools/video_tuner" -B "${TUNER_BUILD_DIR}" -G Ninja
+cmake --build "${TUNER_BUILD_DIR}" --target video_tuner --parallel
+exec "${TUNER_BUILD_DIR}/video_tuner" "$@"

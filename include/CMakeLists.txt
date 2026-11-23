@@ -253,6 +253,7 @@ if(DART_EDITOR_COMMANDS)
             "${_camera_dir}/k230/vicap.hpp"
             "${_camera_dir}/k230/nonai_2d.hpp"
             "${_camera_dir}/k230/sensor_sc132gs.hpp"
+            "${_dart_src}/inference/tensor_prep.hpp"
             "${_dart_src}/recorder/k230/h264.hpp")
     endif()
     if(NOT DART_PWM_K230)

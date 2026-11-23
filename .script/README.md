@@ -180,7 +180,7 @@ USB 默认自动使用同一台板子的第二个 store。`BOARD_DIR` / `BOARD_D
 | `clean-rtos` / `clean-rtos-data` | SSH、本地文件系统或 GIO/MTP 递归删除（见 `_rtos-common.sh`） |
 | `install-rtos` | 往 `~/.bashrc` / `~/.zshrc` 写一段 PATH 追加 |
 | `check-camera-pool.sh` | 用 SDK 头文件和 fake SDK 调用运行相机资源池/生命周期回归检查 |
-| `player` | 独立构建并启动 `tools/video_player` 主机录像播放器 |
+| `tuner` | 独立构建并启动 `tools/video_tuner` 主机录像查看器 |
 
 构建和部署使用 `DART_BUILD_DIR` 指定产物目录（默认 `build-cross`，host 默认 `build`）；
 部署同时兼容旧变量 `BUILD_DIR`，优先级低于 `DART_BUILD_DIR`。相对路径以仓库根目录为基准。
@@ -234,14 +234,14 @@ clean-rtos-data records     # 只清录像（clean-rtos records 同义）
 ## 主机录像播放器
 
 ```bash
-bash .script/player records/rec_0001
-bash .script/player --check records/rec_0001
+bash .script/tuner records/rec_0001
+bash .script/tuner --check records/rec_0001
 ```
 
-`player` 自动增量构建 Qt 主机工具，参数透传给播放器；录像相对路径以调用时的
-工作目录为准。`DART_PLAYER_BUILD_DIR` 可覆盖默认构建目录 `build/video_player`。
-已通过 `install-rtos` 将 `.script/` 加入 PATH 时，也可直接执行 `player`。
-图片和文字关联规则及完整参数见 [播放器说明](../tools/video_player/README.md)。
+`tuner` 自动增量构建 Qt 主机工具，参数透传给查看器；录像相对路径以调用时的
+工作目录为准。`DART_TUNER_BUILD_DIR` 可覆盖默认构建目录 `build/video_tuner`。
+已通过 `install-rtos` 将 `.script/` 加入 PATH 时，也可直接执行 `tuner`。
+图片和文字关联规则及完整参数见 [查看器说明](../tools/video_tuner/README.md)。
 
 ## 注意
 
