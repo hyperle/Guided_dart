@@ -31,9 +31,13 @@
 #     （FAT 覆盖已存在文件不可靠；旧清单保留为 <list>.previous）。
 #
 # 前提：开机自启命令指向文件系统路径
-#   RT-Smart Configuration -> Rtsmart auto execute command string = /sdcard/app/launcher
+#   RT-Smart Configuration -> Rtsmart auto execute command string = /sdcard/app/launcher &
+#   末尾的 & 是 msh 的后台标记：固件开了 MSH_WAIT_LWP_FINISH，不带它时 init 会一直
+#   等 launcher 退出（等于堵住开机）。launcher 会忽略这个裸 &，不会当成清单路径。
 #   而不是 @preload / fastboot：快起跑的是烧在镜像固定位置的 rtapp 备份，
 #   根本不读文件系统，替换 SD 卡文件无效（secure boot 下强制 @preload，本方案不可用）。
+#   命令写进配置还不够：`make` 必须真的重新产出 rtthread.bin 与新镜像，
+#   include/generated/autoconf.h 有值不等于镜像里有值。
 #
 # 硬约束：
 #   1. 一次上电只允许一个 payload。相机 ACL 在 create() 里独占 dart_media

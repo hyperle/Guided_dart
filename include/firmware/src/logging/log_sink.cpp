@@ -10,6 +10,7 @@
 
 #include "storage/directories.hpp"
 #include "system/monotonic_clock.hpp"
+#include "system/thread_stack.hpp"
 
 namespace dart::logging {
 
@@ -33,7 +34,7 @@ bool LogSink::start(std::string_view path, platform::WriteControl* writes) noexc
     drop_report_ms_ = console_report_ms_ = platform::mono_ms();
     console_active_ = false;
     running_ = true;
-    if (::pthread_create(&thread_, nullptr, &LogSink::entry, this) != 0) {
+    if (!platform::start_thread(&thread_, &LogSink::entry, this, platform::kIoStackBytes)) {
         running_ = false;
         return false;
     }

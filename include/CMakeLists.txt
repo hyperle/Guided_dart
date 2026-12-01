@@ -71,6 +71,9 @@ if(DART_CAMERA_K230)
         "${K230_MPP_LIB_DIR}/libisp.a"
         "${K230_MPP_LIB_DIR}/libsys.a"
         "${K230_MPP_LIB_DIR}/libframework.a"
+        # 本 SDK 把 NONAI_2D 的实现编进了 libvenc.a（kd_mpi_nonai_2d_*），
+        # 采集链必须带上它，否则 frame_owner 在只链相机库的目标里链接失败。
+        "${K230_MPP_LIB_DIR}/libvenc.a"
         -Wl,--end-group pthread m)
 
     # 采集线程与交付池：进程内唯一的 VICAP / 2D 调用线程。
@@ -173,7 +176,8 @@ else()
 endif()
 target_link_libraries(dart_recording_formats PUBLIC dart_zlib)
 if(DART_CAMERA_K230)
-    dart_add_cpp_library(dart_video_encoder_k230 "${_dart_src}/recorder/k230/h264.cpp")
+    dart_add_cpp_library(dart_video_encoder_k230
+        "${_dart_src}/recorder/k230/h264.cpp" "${_dart_src}/recorder/k230/jpeg.cpp")
     target_link_libraries(dart_video_encoder_k230 PUBLIC dart_recording_formats
         PRIVATE k230_rtos_app "${K230_MPP_LIB_DIR}/libvenc.a"
         "${K230_MPP_LIB_DIR}/libvb.a" "${K230_MPP_LIB_DIR}/libsys.a")

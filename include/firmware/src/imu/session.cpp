@@ -21,6 +21,7 @@
 #include "imu/interface.hpp"
 #include "storage/directories.hpp"
 #include "system/write_control.hpp"
+#include "system/thread_stack.hpp"
 
 namespace dart::imu {
 
@@ -212,7 +213,7 @@ bool Session::start(
     if (logging_enabled() && !begin_log(initial_seed) && writes_ == nullptr)
         return false;
     used_ = true;
-    if (::pthread_create(&writer_thread_, nullptr, &Session::writer_entry, this) != 0) {
+    if (!platform::start_thread(&writer_thread_, &Session::writer_entry, this)) {
         stop();
         return false;
     }
@@ -222,7 +223,7 @@ bool Session::start(
         accepting_ = true;
     }
     sampling_.store(true);
-    if (::pthread_create(&sample_thread_, nullptr, &Session::sample_entry, this) != 0) {
+    if (!platform::start_thread(&sample_thread_, &Session::sample_entry, this)) {
         stop();
         return false;
     }

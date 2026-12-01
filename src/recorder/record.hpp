@@ -52,7 +52,11 @@ public:
             || config.frame_timeout.count() > 60'000 || config.keep_sessions > 9999
             || config.max_file_bytes == 0 || config.max_file_bytes > Config::kMaxFileBytes
             || config.storage_check_frames == 0 || config.storage_check_frames > 32
-            || static_cast<unsigned>(config.image_format) > static_cast<unsigned>(ImageFormat::kH264))
+            || static_cast<unsigned>(config.image_format) > static_cast<unsigned>(ImageFormat::kJpeg))
+            return Error::kInvalidConfig;
+        if (config.image_format == ImageFormat::kJpeg
+            && (config.jpeg_encoder_factory == nullptr || config.jpeg_quality == 0
+                || config.jpeg_quality > 99))
             return Error::kInvalidConfig;
         if (config.image_format == ImageFormat::kH264
             && (config.video_encoder_factory == nullptr || config.fps > 120
@@ -61,7 +65,8 @@ public:
         return Error::kNone;
     }
     bool valid_view(const camera::FrameView& view) const noexcept {
-        return (view.format == camera::PixelFormat::kY8 || view.format == camera::PixelFormat::kRgb565)
+        return (view.format == camera::PixelFormat::kY8 || view.format == camera::PixelFormat::kRgb565
+     || view.format == camera::PixelFormat::kRgb888)
             && view.valid()
             && view.width == config_.width && view.height == config_.height
             && view.received.count() >= 0;
@@ -137,6 +142,23 @@ public:
         DART_RECORDER_LOAD(buffer_dropped); DART_RECORDER_LOAD(buffered); DART_RECORDER_LOAD(buffer_high_water);
 #undef DART_RECORDER_LOAD
         return s;
+    }
+    /* 录像自己占用的堆：编码器工作区（一次）+ 每槽单帧上界 × 槽数。
+     * 装配层用它核对编译期预算模型，也是板上"内存被谁吃了"的唯一来源。 */
+    struct MemoryUsage {
+        std::size_t workspace_bytes = 0;
+        std::size_t slot_bytes = 0;
+        std::uint32_t slots = 0;
+    };
+    void set_memory(std::size_t workspace_bytes, std::size_t slot_bytes, std::uint32_t slots) noexcept {
+        memory_workspace_.store(workspace_bytes, std::memory_order_relaxed);
+        memory_slot_.store(slot_bytes, std::memory_order_relaxed);
+        memory_slots_.store(slots, std::memory_order_relaxed);
+    }
+    MemoryUsage memory() const noexcept {
+        return MemoryUsage{memory_workspace_.load(std::memory_order_relaxed),
+                           memory_slot_.load(std::memory_order_relaxed),
+                           memory_slots_.load(std::memory_order_relaxed)};
     }
     Details details() const noexcept { std::lock_guard lock(details_mutex_); return details_; }
     bool started() const noexcept { return active_.load(std::memory_order_acquire); }
@@ -215,6 +237,8 @@ private:
     std::atomic<std::uint32_t> queued_{0}, release_pending_{0}, queue_high_water_{0};
     std::atomic<std::uint64_t> buffer_dropped_{0};
     std::atomic<std::uint32_t> buffered_{0}, buffer_high_water_{0};
+    std::atomic<std::size_t> memory_workspace_{0}, memory_slot_{0};
+    std::atomic<std::uint32_t> memory_slots_{0};
 };
 
 } // namespace dart::recorder

@@ -142,9 +142,14 @@ endif()
 
 include(CTest)
 option(DART_BUILD_TESTS "Build host regression tests" OFF)
-if(DART_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING
-    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
-  add_subdirectory(tests)
+# 板端探针（tests/hardware/board/）只在交叉构建下存在，手工运行，不进 ctest。
+option(DART_BUILD_BOARD_PROBES "Build board hardware probes (cross only)" ${CMAKE_CROSSCOMPILING})
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
+  if(CMAKE_CROSSCOMPILING AND DART_BUILD_BOARD_PROBES)
+    add_subdirectory(tests)
+  elseif(DART_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
+    add_subdirectory(tests)
+  endif()
 endif()
 
 # Standalone component reference; build explicitly with --target component_example.

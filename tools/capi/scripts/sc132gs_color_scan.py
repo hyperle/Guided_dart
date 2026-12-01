@@ -7,8 +7,8 @@ RGB565、1080×1280、行跨度 2176 字节（16 像素对齐）。
 两个必须知道的事实：
 
 1. **曝光单位是行数，不是微秒。** 业务层的曝光接口一直以行为单位
-   （`dart_app --exposure` 同样如此），所以 `FIXED_EXPOSURE_LINES` 与
-   `EXPOSURE_*_LINES` 都是行数。增益用 milli（1000 = 1.0x）。
+   曝光使用**微秒**（物理量；驱动内部按行量化，本传感器 1 行 = 6.1728 µs），
+   所以 `FIXED_EXPOSURE_US` 与 `EXPOSURE_*_US` 都是微秒。增益用 milli（1000 = 1.0x）。
 2. **Image 没有 stride 字段。** 所以按 `stride // 2`（1088）构造图像，右侧
    8 列是 ISP 的行尾填充；统计一律在 ROI 内进行，ROI 不得越过可见宽度 1080。
 
@@ -33,15 +33,15 @@ PREVIEW_EVERY = 4                     # 每 N 帧推一次预览，避免 VO 拷
 COLOR_ROI = None                      # (x, y, w, h)，以可见区域为准；None 取中央四分之一
 
 GAIN_SWEEP_ENABLED = True
-FIXED_EXPOSURE_LINES = 400            # 行数；与 dart_app 的 --exposure 同义
+FIXED_EXPOSURE_US = 2500              # 微秒（≈旧的 400 行）
 GAIN_STEPS_MILLI = (1000, 2000, 4000, 8000, 16000, 24000, 28000)   # 1000 = 1.0x
 
 EXPOSURE_SWEEP_ENABLED = True
 FIXED_GAIN_MILLI = 1000
-EXPOSURE_MIN_LINES = 50
-EXPOSURE_MAX_LINES = 400              # 含上限；生成步长不会越过它
-EXPOSURE_STEP_LINES = 10
-EXPOSURE_STEPS_LINES = None           # 设为元组/列表可覆盖上面的范围
+EXPOSURE_MIN_US = 300
+EXPOSURE_MAX_US = 2500                # 含上限；生成步长不会越过它
+EXPOSURE_STEP_US = 60
+EXPOSURE_STEPS_US = None              # 设为元组/列表可覆盖上面的范围
 
 SETTLE_FRAMES = 12                    # 每个设置点先丢弃这么多帧
 SAMPLE_FRAMES = 30
@@ -58,8 +58,8 @@ RESULT_PREFIX = "/sdcard/sc132gs_color_scan"   # 递增编号的 .csv/.jsonl；"
 
 CSV_FIELDS = (
     "sweep", "point", "sample", "frame", "received_ms",
-    "exposure_lines_requested", "gain_milli_requested",
-    "exposure_lines_readback", "gain_milli_readback",
+     "exposure_us_requested", "gain_milli_requested",
+     "exposure_us_readback", "gain_milli_readback",
     "l_mean", "a_mean", "b_lab_mean", "l_stdev", "a_stdev", "b_lab_stdev",
     "l_p05", "l_p95", "a_p05", "a_p95", "b_lab_p05", "b_lab_p95",
     "lab_hue_deg", "lab_chroma",
@@ -89,20 +89,20 @@ def validate_roi(roi, width, height):
 
 
 def exposure_steps():
-    if EXPOSURE_STEPS_LINES is not None:
-        steps = list(EXPOSURE_STEPS_LINES)
+    if EXPOSURE_STEPS_US is not None:
+        steps = list(EXPOSURE_STEPS_US)
         if not steps or any(type(v) is not int or v <= 0 for v in steps):
-            raise ValueError("EXPOSURE_STEPS_LINES 必须是正整数序列")
+            raise ValueError("EXPOSURE_STEPS_US 必须是正整数序列")
         return steps
-    if EXPOSURE_STEP_LINES <= 0:
-        raise ValueError("EXPOSURE_STEP_LINES 必须为正")
-    if EXPOSURE_MIN_LINES <= 0 or EXPOSURE_MIN_LINES > EXPOSURE_MAX_LINES:
+    if EXPOSURE_STEP_US <= 0:
+        raise ValueError("EXPOSURE_STEP_US 必须为正")
+    if EXPOSURE_MIN_US <= 0 or EXPOSURE_MIN_US > EXPOSURE_MAX_US:
         raise ValueError("曝光行数范围非法")
     steps = []
-    value = EXPOSURE_MIN_LINES
-    while value <= EXPOSURE_MAX_LINES:
+    value = EXPOSURE_MIN_US
+    while value <= EXPOSURE_MAX_US:
         steps.append(value)
-        value += EXPOSURE_STEP_LINES
+        value += EXPOSURE_STEP_US
     if not steps:
         raise ValueError("曝光行数范围没有产生任何步长")
     if len(steps) > 256:
@@ -116,10 +116,10 @@ def sweep_points():
         for gain in GAIN_STEPS_MILLI:
             if type(gain) is not int or gain <= 0:
                 raise ValueError("GAIN_STEPS_MILLI 必须是正整数（1000 = 1.0x）")
-            points.append(("gain", FIXED_EXPOSURE_LINES, gain))
+            points.append(("gain", FIXED_EXPOSURE_US, gain))
     if EXPOSURE_SWEEP_ENABLED:
-        for lines in exposure_steps():
-            points.append(("exposure", lines, FIXED_GAIN_MILLI))
+        for exposure_us in exposure_steps():
+            points.append(("exposure", exposure_us, FIXED_GAIN_MILLI))
     if not points:
         raise ValueError("两组扫描都关闭，没有设置点")
     return points
@@ -136,8 +136,8 @@ class Camera:
         self.height = 0
         self.stride = 0
 
-    def open(self, lines, gain_milli):
-        dart.open(exposure_lines=lines, gain_milli=gain_milli,
+    def open(self, exposure_us, gain_milli):
+        dart.open(exposure_us=exposure_us, gain_milli=gain_milli,
                   acquire_timeout_ms=ACQUIRE_TIMEOUT_MS)
         dart.start()
 
@@ -147,11 +147,11 @@ class Camera:
         finally:
             dart.close()
 
-    def set_point(self, lines, gain_milli):
-        dart.set_exposure(lines, gain_milli)
+    def set_point(self, exposure_us, gain_milli):
+        dart.set_exposure(exposure_us, gain_milli)
 
     def readback(self):
-        return dart.exposure_lines(), dart.gain_milli()
+        return dart.exposure_us(), dart.gain_milli()
 
     def frame(self):
         """取一帧，返回 (image, 归还函数)。归还函数必须调用。"""
@@ -240,9 +240,9 @@ def measure(img, roi, sequence, received_ms, context):
     return {
         "sweep": context["sweep"], "point": context["point"], "sample": context["sample"],
         "frame": sequence, "received_ms": received_ms,
-        "exposure_lines_requested": context["lines_requested"],
+         "exposure_us_requested": context["exposure_us_requested"],
         "gain_milli_requested": context["gain_requested"],
-        "exposure_lines_readback": context["lines_readback"],
+         "exposure_us_readback": context["exposure_us_readback"],
         "gain_milli_readback": context["gain_readback"],
         "l_mean": stats.l_mean(), "a_mean": lab_a, "b_lab_mean": lab_b,
         "l_stdev": stats.l_stdev(), "a_stdev": stats.a_stdev(), "b_lab_stdev": stats.b_stdev(),
@@ -340,26 +340,26 @@ def run():
             "gain_steps_milli": list(GAIN_STEPS_MILLI),
         })
 
-        for index, (sweep, lines, gain) in enumerate(points):
-            camera.set_point(lines, gain)
+        for index, (sweep, exposure_us, gain) in enumerate(points):
+            camera.set_point(exposure_us, gain)
             context = {
                 "sweep": sweep, "point": index, "sample": 0,
-                "lines_requested": lines, "gain_requested": gain,
-                "lines_readback": lines, "gain_readback": gain,
+                "exposure_us_requested": exposure_us, "gain_requested": gain,
+                "exposure_us_readback": exposure_us, "gain_readback": gain,
             }
             for _ in range(SETTLE_FRAMES):
                 _, release = camera.frame()
                 release()
-            lines_readback, gain_readback = camera.readback()
-            if lines_readback != lines or gain_readback != gain:
+            us_readback, gain_readback = camera.readback()
+            if us_readback != exposure_us or gain_readback != gain:
                 report.event({"event": "point_mismatch", "point": index,
-                              "requested": [lines, gain],
-                              "readback": [lines_readback, gain_readback]})
-            context["lines_readback"] = lines_readback
+                              "requested": [exposure_us, gain],
+                              "readback": [us_readback, gain_readback]})
+            context["exposure_us_readback"] = us_readback
             context["gain_readback"] = gain_readback
             report.event({"event": "point_start", "point": index, "sweep": sweep,
-                          "exposure_lines": lines, "gain_milli": gain,
-                          "readback": [lines_readback, gain_readback]})
+                          "exposure_us": exposure_us, "gain_milli": gain,
+                          "readback": [us_readback, gain_readback]})
 
             for sample in range(SAMPLE_FRAMES):
                 img, release = camera.frame()
@@ -372,12 +372,12 @@ def run():
                     release()
                 report.row(row)
                 text = "%s #%d E=%d G=%d Lab=%.1f,%.1f,%.1f" % (
-                    sweep, index, lines, gain,
+                    sweep, index, exposure_us, gain,
                     row["l_mean"], row["a_mean"], row["b_lab_mean"])
                 if preview is not None:
                     preview.show(img, text, roi, sample)
             report.event({"event": "point_done", "point": index, "sweep": sweep,
-                          "exposure_lines": lines, "gain_milli": gain})
+                          "exposure_us": exposure_us, "gain_milli": gain})
             print("[SCAN] %d/%d %s 完成" % (index + 1, len(points), sweep))
 
         report.event({"event": "scan_end", "points": len(points),

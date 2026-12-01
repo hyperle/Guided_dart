@@ -37,7 +37,7 @@ public:
 
 using FrameEventSink = void (*)(const FrameEvent&, void*) noexcept;
 
-enum class ImageFormat : std::uint8_t { kPgm, kPbm, kPng, kDbv, kPngStream, kH264 };
+enum class ImageFormat : std::uint8_t { kPgm, kPbm, kPng, kPngColor, kDbv, kPngStream, kH264, kJpeg };
 
 // Views refer either to the held camera frame or to this encoder's workspace.
 // They remain valid until the next encode/reset; borrowed_input retains the lease.
@@ -86,6 +86,11 @@ public:
     std::uint32_t storage_check_frames = 32;
     ImageFormat image_format = ImageFormat::kPgm;
     VideoEncoderFactory video_encoder_factory = nullptr;
+    /* 逐帧 JPEG 用的硬件编码器工厂与画质档位（q_factor，1..99）。
+     * 档案经验：这颗 VENC 的 q_factor 越大文件越小（20 → 约 218 KiB，
+     * 30 → 约 52 KiB，1088×1280），所以"画质更好"要往小调。 */
+    VideoEncoderFactory jpeg_encoder_factory = nullptr;
+    std::uint32_t jpeg_quality = 20;
     std::uint8_t pbm_threshold = 128;
     std::string_view output_directory = "records";
     std::uint32_t keep_sessions = 0; /* 0 = never remove earlier sessions */

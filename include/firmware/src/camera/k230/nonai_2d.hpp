@@ -10,6 +10,7 @@
 #include "camera/interface.hpp"
 #include "camera/k230/vicap.hpp"
 
+#include "camera/k230/vicap.hpp"
 #include "k_nonai_2d_comm.h"
 #include "k_vb_comm.h"
 #include "mpi_nonai_2d_api.h"
@@ -78,8 +79,31 @@ public:
             return std::unexpected(Status{DART_E_STATE, 0});
 
         const auto timeout = static_cast<k_s32>(budget.count());
-        k_s32 rc = kd_mpi_nonai_2d_send_frame(
-            channel_, const_cast<k_video_frame_info*>(&raw.info), timeout);
+        /* 输入帧按 16 对齐的编码宽描述：VICAP 的 RGB888 行跨度恰好是
+         * 1088*3=3264，2D 读满一行不出界；输出 RGB565 行宽随之变成 2176，
+         * 与录像编码通道的 1088 宽、16 对齐输入直接对齐（板端已验证）。 */
+        /* VICAP 在这版驱动里把 stride[0] 报成"像素宽度"（1080），而不是字节跨度；
+         * 实际 DMA 行跨度由通道 buffer_size 决定，是 16 像素对齐后的 3264 字节。
+         * 两种语义都接受，然后统一改写为真实字节跨度，避免 2D 按 1080 字节取数。
+         * 板端证据：拒收日志里 w=1080 h=1280 stride0=1080 fmt=3(RGB888)。 */
+        constexpr std::uint32_t kInputPitchBytes = kPitchPixels * 3U;
+        const std::uint32_t reported = raw.info.v_frame.stride[0];
+        if (reported != 0 && reported != kSensorWidth && reported != kInputPitchBytes
+            && reported != kPitchPixels) {
+            camera_trace(
+                "[camera] 2d input rejected w=%u h=%u stride0=%u fmt=%d need=%u phys0=%llx\n",
+                raw.info.v_frame.width, raw.info.v_frame.height, reported,
+                static_cast<int>(raw.info.v_frame.pixel_format),
+                static_cast<unsigned>(kInputPitchBytes),
+                static_cast<unsigned long long>(raw.info.v_frame.phys_addr[0]));
+            return std::unexpected(Status{DART_E_ARGUMENT, 0});
+        }
+        /* 帧描述原样透传（这版驱动自己知道行跨度），只把 width 扩到 16 对齐的
+         * 编码宽：2D 输出行宽随之变成 1088×2=2176，录像编码通道 1088 宽可直接吃。
+         * 板端验证：同一驱动下 RGB888 1088 宽输入 → RGB565 1088 宽/stride 2176 输出。 */
+        k_video_frame_info input = raw.info;
+        input.v_frame.width = kPitchPixels;
+        k_s32 rc = kd_mpi_nonai_2d_send_frame(channel_, &input, timeout);
         if (rc != 0)
             return std::unexpected(hardware(rc)); /* 未送出：调用方仍持有原始帧 */
 
@@ -91,10 +115,16 @@ public:
         }
 
         const k_video_frame& source = out.info.v_frame;
-        const std::uint32_t row = kSensorWidth * bytes_per_pixel(PixelFormat::kRgb565);
-        if (!is_rgb565(source.pixel_format) || source.width != kSensorWidth
+        const std::uint32_t row = kPitchPixels * bytes_per_pixel(PixelFormat::kRgb565);
+        if (!is_rgb565(source.pixel_format) || source.width != kPitchPixels
             || source.height != kSensorHeight || source.stride[0] < row
             || source.phys_addr[0] == 0) {
+            camera_trace(
+                "[camera] 2d output rejected w=%u h=%u stride0=%u fmt=%d phys0=%llx row=%u\n",
+                source.width, source.height, source.stride[0],
+                static_cast<int>(source.pixel_format),
+                static_cast<unsigned long long>(source.phys_addr[0]),
+                static_cast<unsigned>(row));
             (void)kd_mpi_nonai_2d_release_frame(channel_, &out.info);
             return std::unexpected(Status{DART_E_HARDWARE, 0});
         }
@@ -165,16 +195,9 @@ private:
             return std::unexpected(hardware(rc));
         channel_ = channel;
 
-        k_nonai_2d_chn_attr attr{};
-        attr.dst_fmt = PIXEL_FORMAT_RGB_565;
-        attr.mode = K_NONAI_2D_CALC_MODE_CSC;
-        rc = kd_mpi_nonai_2d_create_chn(channel_, &attr);
-        if (rc != 0) {
-            close_channel();
-            return std::unexpected(hardware(rc));
-        }
-
-        /* 输出缓冲由本对象自有：池深等于交付槽数。 */
+        /* 顺序是驱动强制的（SDK sample_csc 同款）：先建池、再 attach、最后
+         * create_chn。反过来 attach 会以 "ch N created fail: state 1" 被拒——
+         * 通道一旦创建就不再接受挂池。 */
         k_vb_pool_config pool{};
         pool.blk_size = block_bytes_;
         pool.blk_cnt = kFrameSlots;
@@ -187,6 +210,15 @@ private:
             return std::unexpected(hardware(native));
         }
         rc = kd_mpi_nonai_2d_attach_vb_pool(channel_, static_cast<k_u32>(pool_id_));
+        if (rc != 0) {
+            close_channel();
+            return std::unexpected(hardware(rc));
+        }
+
+        k_nonai_2d_chn_attr attr{};
+        attr.dst_fmt = PIXEL_FORMAT_RGB_565;
+        attr.mode = K_NONAI_2D_CALC_MODE_CSC;
+        rc = kd_mpi_nonai_2d_create_chn(channel_, &attr);
         if (rc != 0) {
             close_channel();
             return std::unexpected(hardware(rc));

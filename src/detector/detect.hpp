@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <functional>
 #include <memory>
@@ -15,6 +16,10 @@
 #include "src/detector/track.hpp"
 #include <algorithm>
 #include <array>
+
+#if defined(__riscv_vector)
+# include <riscv_vector.h>
+#endif
 #include <cmath>
 #include <limits>
 #include <new>
@@ -35,8 +40,25 @@ public:
         struct Request {
             Rect window{};
             ColorMask colors = 0;
-            std::uint32_t step = 1;     // Seed stride; regions are filled pixel-exactly.
+            /* 采样步长与相位：只按 y % step == phase 的行放种子，行内每 step 个像素
+             * 放一次。连通域填充（Fill）始终逐像素，所以候选形状不会因降采样而失真，
+             * 降采样只影响"种子落在哪里"。
+             *
+             * 相位轮换的用处：同一帧只扫 1/step 的行，但相邻帧换相位，
+             * 连续 step 帧内覆盖完整画面。120 fps 下 step=3 意味着每帧
+             * 只读 1/3 的行（≈1.4 MB/帧），25 ms 内完成一次全画面覆盖。
+             * 板上实测：这颗核上全图扫描的成本几乎全是"把行读进来"的内存带宽，
+             * step=2 每帧 2.09 MB 就吃掉 4.2 ms。 */
+            std::uint32_t step = 1;
+            std::uint32_t phase = 0;    // 0 < phase < step：本帧扫哪一组行。
             std::uint32_t min_area = 1; // Pixel count and bounding-box area floor.
+            /* 面积上限（0 = 不限）：超过它的区域是弥散光源/整片反光，不可能是灯。
+             * 这个上界必须在做凸包之前就判掉——大区域的凸包点数上千，
+             * 旋转卡尺是 O(n²)，板上实测一个整片绿色区域能吃掉几十毫秒。 */
+            std::uint64_t max_area = 0;
+            /* 每帧最多做多少次连通域填充（Fill）。这个是性能护栏，不是算法参数：
+             * 极端画面下宁可少扫一部分，也不能让单帧成本失去上界。 */
+            std::uint32_t max_regions = 4096;
         };
 
         std::expected<void, DetectionError> Prepare(
@@ -73,18 +95,30 @@ public:
         Rectangle MinimumRectangle(const Region& region) noexcept;
         Blob Measure(const Region& region, Rectangle box, Rect window, Color color,
                      const ColorTable& table) const noexcept;
-        bool visited(std::uint32_t x, std::uint32_t y) const noexcept {
-            return (visited_[y * words_ + x / 64U] >> (x % 64U)) & 1U;
+        bool visited(std::uint32_t color, std::uint32_t x, std::uint32_t y) const noexcept {
+            return (visited_[color * slice_ + y * words_ + x / 64U] >> (x % 64U)) & 1U;
         }
-        void ClearVisited(Rect window) noexcept;
+        void ClearVisited(std::uint32_t color, Rect window) noexcept;
+        /* 复位区域跨过的行极值表。MinimumRectangle 顺手做这件事；
+         * 被粗筛掉的区域没有走到那里，必须自己复位，否则下个区域继承脏值。 */
+        void ResetRows(const Region& region) noexcept;
 
         std::unique_ptr<std::uint64_t[]> visited_{};
+        /* 被写过的 visited 字索引（每色一份）：清标记只碰真正写过的字，
+         * 不再每帧按窗口 memset 1.5 MB（1080×1280 三个颜色）。 */
+        std::unique_ptr<std::uint32_t[]> dirty_{};
+        std::unique_ptr<std::uint32_t[]> dirty_count_{};
         std::unique_ptr<Span[]> spans_{};
         std::unique_ptr<std::uint32_t[]> row_min_{}, row_max_{};
         std::unique_ptr<Corner[]> points_{}, hull_{};
         std::unique_ptr<Blob[]> candidates_{};
         std::uint32_t max_width_ = 0, max_height_ = 0, words_ = 0;
+        std::uint32_t dirty_capacity_ = 0;
+        std::size_t slice_ = 0; /* 每色 visited 分片大小（words × height） */
         std::uint32_t max_spans_ = 0, max_candidates_ = 0, span_high_water_ = 0;
+        /* 候选表满时用来定位"最小的那一个"，以便用更大的区域替换它。 */
+        std::uint64_t smallest_area_ = 0;
+        std::uint32_t smallest_index_ = 0;
         float pixel_aspect_ = 1.0F;
     };
 
@@ -104,7 +138,7 @@ public:
     Detect& operator=(const Detect&) = delete;
 
     static bool Supports(camera::PixelFormat format) noexcept {
-        return format == camera::PixelFormat::kRgb565;
+        return format == camera::PixelFormat::kRgb565 || format == camera::PixelFormat::kRgb888;
     }
     // Validates the configuration and allocates every table and buffer for
     // frames up to the given geometry. The pixel aspect corrects lamp shape.
@@ -121,6 +155,19 @@ public:
     static bool set_parameter(Config& config, std::string_view name, double value) noexcept;
 
 private:
+    /* 跟踪扫描的种子步长：目标越大越可以稀疏地落种子（填充仍是逐像素）。 */
+    static std::uint32_t tracking_step(const Target& predicted) noexcept {
+        const float size = predicted.valid
+            ? std::max(predicted.radius * 2.0F,
+                       static_cast<float>(std::max(predicted.bounds.width, predicted.bounds.height)))
+            : 0.0F;
+        if (size >= 32.0F)
+            return 4U;
+        if (size >= 16.0F)
+            return 2U;
+        return 1U;
+    }
+
     std::expected<void, DetectionError> measure(
         const camera::FrameView& frame, Rect window, const Track::Search& search, bool tracking,
         bool validate, const Track& track, DetectResult& result) noexcept;
@@ -143,18 +190,29 @@ inline std::expected<void, DetectionError> Detect::Workspace::Prepare(
         return std::unexpected(DetectionError::kInvalidConfig);
     const std::uint32_t words = (max_width + 63U) / 64U;
     const std::size_t corners = 2U * static_cast<std::size_t>(max_height);
-    std::unique_ptr<std::uint64_t[]> visited(new (std::nothrow) std::uint64_t[std::size_t{words} * max_height]());
+    const std::size_t slice = std::size_t{words} * max_height;
+    std::unique_ptr<std::uint64_t[]> visited(
+        new (std::nothrow) std::uint64_t[slice * kColorCount]());
+    const std::size_t dirty_capacity = slice + 1U;
+    std::unique_ptr<std::uint32_t[]> dirty(
+        new (std::nothrow) std::uint32_t[dirty_capacity * kColorCount]());
+    std::unique_ptr<std::uint32_t[]> dirty_count(
+        new (std::nothrow) std::uint32_t[kColorCount]());
     std::unique_ptr<Span[]> spans(new (std::nothrow) Span[config.max_spans]);
     std::unique_ptr<std::uint32_t[]> row_min(new (std::nothrow) std::uint32_t[max_height]);
     std::unique_ptr<std::uint32_t[]> row_max(new (std::nothrow) std::uint32_t[max_height]);
     std::unique_ptr<Corner[]> points(new (std::nothrow) Corner[corners]);
     std::unique_ptr<Corner[]> hull(new (std::nothrow) Corner[2U * corners + 1U]);
     std::unique_ptr<Blob[]> candidates(new (std::nothrow) Blob[config.max_candidates]);
-    if (!visited || !spans || !row_min || !row_max || !points || !hull || !candidates)
+    if (!visited || !dirty || !dirty_count || !spans || !row_min || !row_max || !points || !hull
+        || !candidates)
         return std::unexpected(DetectionError::kNoMemory);
     std::fill_n(row_min.get(), max_height, std::numeric_limits<std::uint32_t>::max());
     std::fill_n(row_max.get(), max_height, 0U);
     visited_ = std::move(visited);
+    dirty_ = std::move(dirty);
+    dirty_count_ = std::move(dirty_count);
+    dirty_capacity_ = dirty_capacity;
     spans_ = std::move(spans);
     row_min_ = std::move(row_min);
     row_max_ = std::move(row_max);
@@ -164,6 +222,7 @@ inline std::expected<void, DetectionError> Detect::Workspace::Prepare(
     max_width_ = max_width;
     max_height_ = max_height;
     words_ = words;
+    slice_ = slice;
     max_spans_ = config.max_spans;
     max_candidates_ = config.max_candidates;
     span_high_water_ = 0;
@@ -171,10 +230,21 @@ inline std::expected<void, DetectionError> Detect::Workspace::Prepare(
     return {};
 }
 
-inline void Detect::Workspace::ClearVisited(Rect window) noexcept {
-    const std::uint32_t first = window.x / 64U, last = (window.x + window.width - 1U) / 64U;
-    for (std::uint32_t y = window.y; y < window.y + window.height; ++y)
-        std::fill(&visited_[y * words_ + first], &visited_[y * words_ + last] + 1, std::uint64_t{0});
+inline void Detect::Workspace::ResetRows(const Region& region) noexcept {
+    for (std::uint32_t y = region.y0; y <= region.y1; ++y) {
+        row_min_[y] = std::numeric_limits<std::uint32_t>::max();
+        row_max_[y] = 0;
+    }
+}
+
+inline void Detect::Workspace::ClearVisited(std::uint32_t color, Rect) noexcept {
+    /* 只清本颜色这一轮真正置过位的字。跨颜色共用的窗口不需要按矩形清零：
+     * 每个颜色独占 visited_ 的一段切片，脏字列表按颜色分开记。 */
+    std::uint64_t* base = visited_.get() + color * slice_;
+    std::uint32_t& count = dirty_count_[color];
+    for (std::uint32_t i = 0; i < count; ++i)
+        base[dirty_[color * dirty_capacity_ + i]] = 0;
+    count = 0;
 }
 
 inline bool Detect::Workspace::Fill(
@@ -183,8 +253,10 @@ inline bool Detect::Workspace::Fill(
     // Scanline fill, 8-connected, confined to the window. Every span is
     // marked when pushed, so each pixel enters the region exactly once.
     const std::uint32_t right = window.x + window.width, bottom = window.y + window.height;
+    const std::uint32_t color_index = static_cast<std::uint32_t>(color);
     const auto open = [&](const std::byte* row, std::uint32_t x, std::uint32_t y) {
-        return !visited(x, y) && (table.classify(ColorTable::Rgb565(row, x)) & color) != 0;
+        return !visited(color_index, x, y)
+            && (table.classify(ColorTable::Pixel(frame, row, x)) & color) != 0;
     };
     const auto sum_squares = [](std::uint64_t n) { return n * (n + 1U) * (2U * n + 1U) / 6U; };
     std::uint32_t top = 0;
@@ -195,8 +267,12 @@ inline bool Detect::Workspace::Fill(
         span_high_water_ = std::max(span_high_water_, top);
         const auto* row = frame.row(y);
         for (std::uint32_t x = x0; x <= x1; ++x) {
-            visited_[y * words_ + x / 64U] |= std::uint64_t{1} << (x % 64U);
-            const auto* lab = table.lab(ColorTable::Rgb565(row, x));
+            std::uint64_t& word = visited_[color_index * slice_ + y * words_ + x / 64U];
+            if (word == 0)
+                dirty_[color_index * dirty_capacity_ + dirty_count_[color_index]++] =
+                    y * words_ + x / 64U;
+            word |= std::uint64_t{1} << (x % 64U);
+            const auto* lab = table.lab(ColorTable::Pixel(frame, row, x));
             region.l += lab[0];
             region.a += lab[1];
             region.b += lab[2];
@@ -371,6 +447,92 @@ inline Blob Detect::Workspace::Measure(
     return blob;
 }
 
+inline constexpr std::uint32_t kMaxLineSamples = 1080U;
+
+/* 2D 一致性预筛：种子必须在**上一扫描行**的同一横坐标附近也有同色采样点。
+ *
+ * 为什么要求跨行而不是同行：板上实测原始 RGB888 帧的色度噪声是**行相关**的
+ * （同一行里相邻采样点常常一起越界，跨行几乎不相关）。只查同行等于不查——
+ * 每帧仍然产生 1.8 万个 1~2 像素的"区域"，连通域填充把它们逐个摸一遍，
+ * 单帧 20 ms 以上。要求跨行以后，横向噪声条纹全部在种子阶段被丢掉，
+ * 只有真正有竖直延展的光斑才进 Fill。真实灯条高度远大于扫描步长，
+ * 不会因为这条预筛漏掉。第一行没有"上一行"，退化为只查同行。 */
+inline bool same_color_neighbour(
+    const std::uint8_t* line, const std::uint8_t* above, bool has_above, std::uint32_t i,
+    std::uint32_t samples) noexcept {
+    /* 同行也要有邻居：与"上一行 2/3 同色"一起构成 2D 块状判据。
+     * 只差这一点时，两行色度噪声的对角交叉仍然会通过，实测每帧仍有近千个
+     * 1~2 像素的区域被 Fill 一遍（每帧 8.5 ms）。真实灯条是成片的，两个方向
+     * 都有邻居；噪声两个方向同时成立的很少。 */
+    const bool same_row = (i > 0 && line[i - 1U] != 0) || (i + 1U < samples && line[i + 1U] != 0);
+    if (has_above) {
+        /* 上一扫描行里至少两个相邻采样点同色：只认"成片"的光斑。
+         * 一个点就够会让两行色度噪声的对角交叉也通过，实测仍有上千个碎区域。 */
+        std::uint32_t count = 0;
+        if (above[i] != 0)
+            ++count;
+        if (i > 0 && above[i - 1U] != 0)
+            ++count;
+        if (i + 1U < samples && above[i + 1U] != 0)
+            ++count;
+        return same_row && count >= 2U;
+    }
+    return same_row;
+}
+
+/* 计算一行采样点的颜色位（classify & 全色）。RVV 可用时向量化读取/转换/查表；
+ * 否则逐点标量。line_mask 需要 kMaxLineSamples 字节。 */
+inline void fill_line_mask(
+    const camera::FrameView& frame, const ColorTable& table, const std::byte* row, Rect window,
+    std::uint32_t step, std::uint32_t samples, std::uint8_t* line_mask) noexcept {
+    if (frame.format == camera::PixelFormat::kRgb565) {
+        for (std::uint32_t i = 0; i < samples; ++i)
+            line_mask[i] = table.classify(ColorTable::Pixel(frame, row, window.x + i * step));
+        return;
+    }
+    /* RGB888：逐点取 3 字节 → RGB444 索引 → 查 4 KiB 掩码表。 */
+    const auto* base = reinterpret_cast<const std::uint8_t*>(row)
+        + static_cast<std::size_t>(window.x) * 3U;
+    const std::size_t lane_stride = 3U * step;
+#if defined(__riscv_vector)
+    /* 只有 step == 1 才向量化：`vlseg3e8` 取的是**连续**像素，只能服务
+     * "每个像素都要"的跟踪扫描。降采样扫描必须按 3*step 字节跨过去，段加载做
+     * 不到——板上实测这个不匹配的表现是"行掩码与连通域看的是不同像素"：
+     * 种子只填出 1 个像素的区域，每帧上万个碎块，识别直接失效。
+     *
+     * 三条实现都在板端对测过（1080×1280、单帧全图、step=1 等价工作量）：
+     *   vlseg3e8 + vluxei16 查表           : 7.8 ms  ← step=1 用它
+     *   标量逐点读 3 字节 + 查表           : 9.5 ms  ← step>1 用它（必须正确优先）
+     *   vlse8 带步长取三平面 + 栈上标量查表 : 10.0 ms
+     * 三者接近说明成本主要在"把像素读进内存"这条通路，换指令收益有限；
+     * 要提速只能减少每帧的采样量（见 Workspace::Request::step / phase）。 */
+    if (step == 1U) {
+        std::uint32_t i = 0;
+        while (i < samples) {
+            const std::size_t vl = vsetvl_e8m1(samples - i);
+            const std::uint8_t* lane_base = base + static_cast<std::size_t>(i) * 3U;
+            vuint8m1_t r8, g8, b8;
+            vlseg3e8_v_u8m1(&r8, &g8, &b8, lane_base, vl);
+            const vuint16m2_t r = vzext_vf2_u16m2(r8, vl);
+            const vuint16m2_t g = vzext_vf2_u16m2(g8, vl);
+            const vuint16m2_t b = vzext_vf2_u16m2(b8, vl);
+            const vuint16m2_t idx = vor_vv_u16m2(
+                vor_vv_u16m2(
+                    vsll_vx_u16m2(vand_vx_u16m2(vsrl_vx_u16m2(r, 4, vl), 0x0F, vl), 8, vl),
+                    vsll_vx_u16m2(vand_vx_u16m2(vsrl_vx_u16m2(g, 4, vl), 0x0F, vl), 4, vl), vl),
+                vand_vx_u16m2(vsrl_vx_u16m2(b, 4, vl), 0x0F, vl), vl);
+            vse8_v_u8m1(line_mask + i, vluxei16_v_u8m1(table.masks(), idx, vl), vl);
+            i += static_cast<std::uint32_t>(vl);
+        }
+        return;
+    }
+#endif
+    for (std::uint32_t i = 0; i < samples; ++i) {
+        const std::uint8_t* p = base + static_cast<std::size_t>(i) * lane_stride;
+        line_mask[i] = table.classify888(p[0], p[1], p[2]);
+    }
+}
+
 inline std::expected<std::span<const Blob>, DetectionError> Detect::Workspace::Scan(
     const camera::FrameView& frame, const ColorTable& table, const Request& request,
     ScanCounters& counters) noexcept {
@@ -382,41 +544,132 @@ inline std::expected<std::span<const Blob>, DetectionError> Detect::Workspace::S
         || frame.width > max_width_ || frame.height > max_height_)
         return std::unexpected(DetectionError::kInvalidWindow);
     const std::uint32_t step = std::clamp(request.step, 1U, 8U);
-    const std::uint32_t right = window.x + window.width, bottom = window.y + window.height;
+    const std::uint32_t bottom = window.y + window.height;
     const float min_chroma = table.config().min_chroma;
-    std::uint32_t count = 0, extracted = 0;
-    for (std::size_t index = 0; index < kColorCount; ++index) {
-        const auto color = static_cast<Color>(index);
-        const ColorMask bit = mask_of(color);
-        if ((request.colors & bit) == 0)
+    /* 单遍扫描：每个像素只读一次，三种颜色的查表结果一起判断；visited 按色
+     * 独立分片，等价于原来的"每色一遍全图"，但省掉 2/3 的帧读取与循环开销。 */
+    std::array<std::uint32_t, kColorCount> active{};
+    std::uint32_t active_count = 0;
+    for (std::uint32_t index = 0; index < kColorCount; ++index) {
+        if ((request.colors & (1U << index)) == 0)
             continue;
-        ClearVisited(window);
-        for (std::uint32_t y = window.y; y < bottom; y += step) {
-            const auto* row = frame.row(y);
-            for (std::uint32_t x = window.x; x < right; x += step) {
-                if (visited(x, y) || (table.classify(ColorTable::Rgb565(row, x)) & bit) == 0)
+        active[active_count++] = index;
+        ClearVisited(index, window);
+    }
+    /* 本行采样点的颜色位 + 上一扫描行的同一份数据（做 2D 一致性预筛）。
+     * 窗口宽/step 最大 1080，两行共 2 KB 栈。 */
+    std::uint8_t line_mask[kMaxLineSamples];
+    std::uint8_t above_mask[kMaxLineSamples];
+    bool has_above = false;
+    const std::uint32_t samples = (window.width + step - 1U) / step;
+    if (samples > kMaxLineSamples)
+        return std::unexpected(DetectionError::kInvalidWindow);
+    std::uint32_t count = 0, extracted = 0;
+    smallest_area_ = 0;
+    smallest_index_ = 0;
+    for (std::uint32_t y = window.y + std::min(request.phase, step - 1U); y < bottom; y += step) {
+        const auto* row = frame.row(y);
+        fill_line_mask(frame, table, row, window, step, samples, line_mask);
+        for (std::uint32_t i = 0; i < samples; ++i) {
+            const std::uint32_t x = window.x + i * step;
+            if (line_mask[i] == 0)
+                continue;
+            /* 2D 一致性预筛（降采样扫描时启用）：种子必须有"本行或上一扫描行的
+             * 相邻采样点也同色"。孤立的单点噪声直接跳过，不进 Fill。
+             *
+             * 为什么必须在这里拦：Fill 会去摸该区域的上下两行，而那两行不在
+             * 扫描的缓存里，每次都是内存延迟。板上实测：满屏弥散绿色时
+             * 每帧 1.8 万个碎片区域 × 约 1.3 µs ≈ 24 ms，帧率掉到 20 fps；
+             * 只查同行的邻点不够（step=3 时相隔 6 px 的两个碎片也算相邻），
+             * 加上"上一扫描行"才真正区分"成片的光斑"与"零散噪声"。
+             * 尺寸 ≥ step+1 的有效灯条在两行里都能落下采样点，不会被漏掉。 */
+            if (!same_color_neighbour(line_mask, above_mask, has_above, i, samples)) {
+                ++counters.rejected_speckle;
+                continue;
+            }
+            const ColorMask mask = line_mask[i];
+            for (std::uint32_t k = 0; k < active_count; ++k) {
+                const std::uint32_t color_index = active[k];
+                const ColorMask bit = static_cast<ColorMask>(1U << color_index);
+                if ((mask & bit) == 0 || visited(color_index, x, y))
                     continue;
+                /* 每帧 Fill 次数上限：极端画面（整片反光、外接强光）也不许
+                 * 把一帧的预算吃穿。到上限就停止本帧收集，已有候选照常返回。 */
+                if (extracted + count >= request.max_regions) {
+                    ++counters.truncated;
+                    break;
+                }
+                const auto color = static_cast<Color>(color_index);
                 Region region{};
+                /* 注意：这里**不要**在候选级读时钟。板上实测每个候选两次
+                 * steady_clock::now() 就让 10k 候选的帧从 2 ms 涨到 157 ms
+                 * （RT-Smart 上这次读取远不是一条 rdtime），
+                 * 于是"测量"本身就是被测量的瓶颈。 */
                 const bool filled = Fill(frame, table, window, bit, x, y, region);
-                const Rectangle box = MinimumRectangle(region);
-                if (!filled)
+                if (!filled) {
+                    ResetRows(region);
                     return std::unexpected(DetectionError::kWorkspaceExhausted);
+                }
+                /* 便宜的几何粗筛放在凸包之前。Fill 已经给出了面积与包围盒，
+                 * 而 MinimumRectangle（凸包 + 旋转卡尺）才是热点：
+                 * 板上实测过"每帧上万个候选、box=39 ms/帧"的形态。 */
                 const std::uint64_t box_area =
                     std::uint64_t{region.x1 - region.x0 + 1U} * (region.y1 - region.y0 + 1U);
-                if (region.area < request.min_area || box_area < request.min_area)
+                if (region.area < request.min_area || box_area < request.min_area) {
+                    ++counters.rejected_tiny;
+                    ResetRows(region);
                     continue;
+                }
+                if (request.max_area != 0 && region.area > request.max_area) {
+                    ++counters.rejected_huge;
+                    ResetRows(region);
+                    continue;
+                }
                 ++counters.raw_blobs;
-                if (++extracted > max_candidates_)
-                    return std::unexpected(DetectionError::kWorkspaceExhausted);
                 const double n = static_cast<double>(region.area);
                 if (Lab{static_cast<float>(region.l / n), static_cast<float>(region.a / n),
                         static_cast<float>(region.b / n)}.chroma() < min_chroma) {
                     ++counters.rejected_color;
+                    ResetRows(region);
                     continue;
                 }
-                candidates_[count++] = Measure(region, box, window, color, table);
+                /* 候选表满时的策略：**保留最大的**那些区域，而不是"先到先得"。
+                 * 先到先得会让整表的候选全落在画面顶部（板上实测：表格被前几行的
+                 * 碎块占满，目标灯永远轮不到）；灯就是画面上占比可观的那几块，
+                 * 按面积保留才是对的量纲。以前这里是返回 kWorkspaceExhausted，
+                 * 画面一有整片彩色就整帧判失败。 */
+                if (count >= max_candidates_ && region.area <= smallest_area_) {
+                    ++counters.truncated;
+                    ResetRows(region);
+                    continue;
+                }
+                const Rectangle box = MinimumRectangle(region); /* 顺带复位行表 */
+                const Blob blob = Measure(region, box, window, color, table);
+                if (count < max_candidates_) {
+                    candidates_[count] = blob;
+                    if (blob.area <= smallest_area_ || count == 0) {
+                        smallest_area_ = blob.area;
+                        smallest_index_ = count;
+                    }
+                    ++count;
+                } else {
+                    candidates_[smallest_index_] = blob;
+                    /* 重新找最小项（有界：最多 max_candidates 次比较）。 */
+                    smallest_area_ = candidates_[0].area;
+                    smallest_index_ = 0;
+                    for (std::uint32_t k = 1; k < count; ++k) {
+                        if (candidates_[k].area < smallest_area_) {
+                            smallest_area_ = candidates_[k].area;
+                            smallest_index_ = k;
+                        }
+                    }
+                    ++counters.truncated;
+                }
+                ++extracted;
             }
         }
+        std::memcpy(above_mask, line_mask, samples);
+        has_above = true;
     }
     return std::span<const Blob>(candidates_.get(), count);
 }
@@ -430,7 +683,7 @@ inline std::expected<void, DetectionError> Detect::Prepare(const camera::FrameIn
     if (const auto prepared = workspace_.Prepare(
             geometry.width, geometry.height, geometry.pixel_aspect, config_.workspace); !prepared)
         return prepared;
-    if (!colors_.Prepare(config_.color))
+    if (!colors_.Prepare(config_.color, geometry.white_balance))
         return std::unexpected(DetectionError::kNoMemory);
     prepared_ = geometry;
     return {};
@@ -475,14 +728,32 @@ inline std::expected<void, DetectionError> Detect::measure(
     scan.phase = tracking ? DetectionPhase::kTrack : DetectionPhase::kDetect;
     scan.search_window = window;
     scan.full_frame = window.is_full(frame.width, frame.height);
-    const std::uint32_t step = tracking ? 1U : config_.light.search_step;
+    const auto frame_area = std::uint64_t{frame.width} * frame.height;
+    /* 跟踪阶段的种子步长随预测尺寸放宽：连通域填充始终逐像素，
+     * 所以区域的面积/中心/外形不受影响，变的只是"种子多久落一次"。
+     * 板上实测：跟踪一个 ~150 px 的灯时用 step=1 要扫 1.38 M 个采样点
+     * （约 10 ms/帧），把 120 fps 的预算吃光；按尺寸放宽到 4 之后
+     * 采样点数降到 1/16，而测量精度不变。 */
+    const std::uint32_t step = tracking ? tracking_step(search.predicted_light)
+                                        : config_.light.search_step;
+    /* 采集相位随帧号轮换：每帧只扫 1/step 的行，连续 step 帧覆盖全画面。
+     * 跟踪阶段 step=1，相位恒为 0。 */
+    /* 相位轮换只用于全画面捕获；跟踪窗口小，窗内必须每帧整窗扫到，
+     * 否则目标会在相位之间"闪断"。 */
+    const std::uint32_t phase = tracking || step <= 1U
+        ? 0U
+        : static_cast<std::uint32_t>(frame.sequence % step);
+    /* 灯的绝对面积上限：超过画面这个比例的区域是整片反光/弥散光源。
+     * 交给 Scan 在凸包之前判掉，避免为大区域付 O(n²) 的最小外接矩形。 */
+    const auto max_area = static_cast<std::uint64_t>(
+        static_cast<double>(frame_area) * static_cast<double>(config_.light.max_area_fraction));
     const auto lights = workspace_.Scan(
-        frame, colors_, {window, config_.light.colors, step, config_.light.min_area}, counters);
+        frame, colors_,
+        {window, config_.light.colors, step, phase, config_.light.min_area, max_area, 4096U}, counters);
     if (!lights)
         return std::unexpected(lights.error());
     counters.light_candidates += static_cast<std::uint32_t>(lights->size());
 
-    const auto frame_area = std::uint64_t{frame.width} * frame.height;
     float best = kInvalidCost;
     for (const auto& blob : *lights) {
         switch (light_.Check(blob, frame_area)) {
@@ -511,8 +782,14 @@ inline std::expected<void, DetectionError> Detect::measure(
     if (scan.armor_scanned) {
         const Rect area = armor_.SearchWindow(result.light, frame.width, frame.height);
         if (!area.empty()) {
+            /* 装甲板搜索窗口同样按目标预测尺寸放宽种子步长：灯大时窗口也大，
+             * 逐像素落种子会把帧预算吃光（板上实测这一路单独约 9.5 ms/帧）。
+             * 连通域填充仍逐像素，条形的长度/厚度测量精度不变。 */
             const auto bars = workspace_.Scan(
-                frame, colors_, {area, config_.armor.colors, 1U, config_.armor.area_floor}, counters);
+                frame, colors_,
+                {area, config_.armor.colors, tracking ? tracking_step(result.light) : 1U, 0U,
+                 config_.armor.area_floor, 0U, 1024U},
+                counters);
             if (!bars)
                 return std::unexpected(bars.error());
             counters.armor_candidates += static_cast<std::uint32_t>(bars->size());

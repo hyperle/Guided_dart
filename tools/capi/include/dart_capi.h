@@ -19,7 +19,7 @@ extern "C" {
  * dart_capi_last_native() 读取，与业务层的 Status{native} 一致。
  */
 
-#define DART_CAPI_VERSION 1
+#define DART_CAPI_VERSION 2  /* 2: 曝光单位由"行"改为微秒 */
 
 /* 借出的一帧。pixels 的有效期到 dart_capi_release() 为止；
  * 同一时刻只允许一帧在外面，未归还会让相机停流报忙。 */
@@ -44,7 +44,7 @@ int dart_capi_version(void);
 
 /* 打开相机并应用初始曝光/增益（lines == 0 表示保留驱动初始化值）。
  * 进程内只允许一次成功打开；重复调用返回 DART_E_BUSY 或 DART_E_STATE。 */
-int dart_capi_open(uint32_t exposure_lines, uint32_t gain_milli, uint32_t acquire_timeout_ms);
+int dart_capi_open(uint32_t exposure_us, uint32_t gain_milli, uint32_t acquire_timeout_ms);
 
 /* 启动/停止采集线程。stop 之前必须先归还在外的一帧。 */
 int dart_capi_start(void);
@@ -62,8 +62,8 @@ int dart_capi_release(void);
 
 /* 曝光/增益请求：只写请求槽，由采集线程在下一帧前生效，
  * 因此回读值可能滞后一帧。 */
-int dart_capi_set_exposure(uint32_t lines, uint32_t gain_milli);
-uint32_t dart_capi_exposure_lines(void);
+int dart_capi_set_exposure(uint32_t exposure_us, uint32_t gain_milli);
+uint32_t dart_capi_exposure_us(void);
 uint32_t dart_capi_gain_milli(void);
 
 void dart_capi_stats_get(dart_capi_stats* out);

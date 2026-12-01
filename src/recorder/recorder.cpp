@@ -19,8 +19,8 @@ public:
     Recorder(const recorder::Config& config, recorder::RecorderStatus& status,
              platform::WriteControl* writes, wire::ErrorHandler& errors) noexcept
         : wire::Component("recorder", 240.0, errors), settings_(config), channel_(),
-          status_(status), writes_(writes), record_(config), encoder_(config),
-          storage_(config, channel_, status, writes) {}
+          status_(status), writes_(writes), record_(settings_), encoder_(settings_),
+          storage_(settings_, channel_, status, writes) {}
 
     ~Recorder() override { stop(); }
 
@@ -34,6 +34,8 @@ private:
         if (!channel_.prepare(settings_, status_) || !encoder_.prepare()
             || !storage_.prepare(area, encoder_.max_output_bytes()))
             return fail("prepare", "recorder prepare failed", 0);
+        /* 把真实占用报给装配层，用于核对编译期预算模型。 */
+        status_.set_memory(encoder_.memory_bytes(), encoder_.max_output_bytes(), settings_.queue_slots);
         return true;
     }
 
@@ -63,7 +65,16 @@ private:
         } else {
             const auto begin = std::chrono::steady_clock::now();
             status_.count_encode_attempt();
-            output_ = encoder_.encode(frame_.handle.view());
+            /* 两段式：absorb 读像素（硬件 CSC 也在这里），读完整帧后立即归还相机
+             * 租约；编码/取码流/落盘都在释放之后。相机通道只有几块缓冲，
+             * 租约多占一块就让 VICAP 拿不到可写的块（板上实测：连做 CSC+编码
+             * 约 20 ms/帧时相机交付掉到 41 fps）。 */
+            const auto& view = frame_.handle.view();
+            if (encoder_.absorb(view)) {
+                if (!encoder_.borrows_source())
+                    frame_.handle = camera::FrameLease{};
+                output_ = encoder_.store();
+            }
             const auto elapsed = static_cast<std::uint64_t>(
                 std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - begin).count());
@@ -157,7 +168,10 @@ private:
         storage_.fail(errno);
     }
 
-    const recorder::Config& settings_;
+    /* 自己持有配置副本：Config 很小（路径是 static 字面量），这样组件不再依赖
+     * 装配层的局部对象活多久。之前存 const& 时，装配层把配置放在 if 块里，
+     * 块结束就悬垂，板上表现为初始化阶段读到垃圾。 */
+    recorder::Config settings_;
     recorder::FrameChannel channel_;
     recorder::RecorderStatus& status_;
     platform::WriteControl* writes_;

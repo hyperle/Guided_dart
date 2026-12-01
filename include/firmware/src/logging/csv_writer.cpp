@@ -15,6 +15,7 @@
 
 #include "storage/directories.hpp"
 #include "system/write_control.hpp"
+#include "system/thread_stack.hpp"
 
 namespace dart::logging {
 
@@ -38,7 +39,7 @@ bool CsvWriter::open(
     head_ = tail_ = count_ = 0;
     dropped_ = io_errors_ = 0;
     running_.store(true);
-    if (::pthread_create(&thread_, nullptr, &CsvWriter::entry, this) != 0) {
+    if (!platform::start_thread(&thread_, &CsvWriter::entry, this, platform::kIoStackBytes)) {
         running_.store(false);
         return false;
     }

@@ -168,9 +168,34 @@ static void sleep_ms(int ms) {
     }
 }
 
-static void llog(const char* fmt, ...) {
-    if (dart_writes_paused(dart_write_pause_path()))
+/* 开机那一刻文件系统可能还没就绪：/sdcard 与 /data 都在 init 阶段挂载，
+ * 而自启命令由同一阶段的 msh_exec 执行，两者没有先后保证。这里对清单和
+ * payload 做有限次重试，并在失败时把原因同时打到控制台，避免"开机什么都没发生"。 */
+static int wait_readable(const char* path, int timeout_ms) {
+    for (int waited = 0;; waited += 100) {
+        if (access(path, R_OK) == 0)
+            return 0;
+        if (waited >= timeout_ms)
+            return -1;
+        sleep_ms(100);
+    }
+}
+
+static void console_note(const char* fmt, ...) {
+    char body[MAX_LINE];
+    va_list ap;
+    int n;
+
+    va_start(ap, fmt);
+    n = vsnprintf(body, sizeof(body), fmt, ap);
+    va_end(ap);
+    if (n <= 0)
         return;
+    (void)!write(STDERR_FILENO, "[launcher] ", 11);
+    (void)!write(STDERR_FILENO, body, strlen(body));
+}
+
+static void llog(const char* fmt, ...) {
     char body[MAX_LINE];
     char line[MAX_LINE + 64];
     va_list ap;
@@ -190,6 +215,11 @@ static void llog(const char* fmt, ...) {
     if ((size_t)total >= sizeof(line))
         total = (int)sizeof(line) - 1;
 
+    /* write.pause 只用来停"落盘"，不该把开机过程变成黑盒：暂停时退到控制台。 */
+    if (dart_writes_paused(dart_write_pause_path())) {
+        (void)!write(STDERR_FILENO, line, (size_t)total);
+        return;
+    }
     fd = open(g_log_path, O_WRONLY | O_CREAT | O_APPEND, 0666);
     if (fd < 0 && errno == ENOENT) {
         ensure_dir(g_opt.log_dir);
@@ -370,11 +400,12 @@ static int launch_one(const char* path, int lineno) {
     int console_index = -1;
 
     /* 1) 文件存在性预检：在父进程报错比子进程 exec 失败更清晰 */
-    if (stat(path, &st) != 0) {
+    if (wait_readable(path, 15000) != 0 || stat(path, &st) != 0) {
         llog(
             "level=ERROR module=launcher op=precheck line=%d code=stat_failed "
             "err=%s path=%s\n",
             lineno, strerror(errno), path);
+        console_note("payload 15s 内不可读: %s\n", path);
         return -1;
     }
 
@@ -544,6 +575,7 @@ int main(int argc, char* argv[]) {
     int lineno = 0;
     int i;
     int list_given = 0;
+    int msh_bg = 0; /* 固件自启命令带了 msh 的后台标记 & */
     pid_t lock_pid;
     char item[MAX_LINE] = "";
     int item_lineno = 0;
@@ -591,6 +623,13 @@ int main(int argc, char* argv[]) {
         } else if (a[0] == '-' && a[1] != '\0') {
             fprintf(stderr, "%s: 未知选项 %s（-h 查看用法）\n", argv[0], a);
             return 2;
+        } else if (a[0] == '&' && a[1] == '\0') {
+            /* 固件的开机自启命令写成 "/sdcard/app/launcher &" 时，msh 只把末尾
+             * 的 & 当后台标志（msh.c:_msh_exec_lwp 里的 bg），**argv 里仍然带着
+             * 它**。这个 & 属于 msh，不是本程序的清单路径：忽略它，否则开机时
+             * list_path 会变成 "&"，清单打不开，自启链路静默失效。 */
+            msh_bg = 1;
+            continue;
         } else if (!list_given) {
             g_opt.list_path = a;
             list_given = 1;
@@ -609,6 +648,12 @@ int main(int argc, char* argv[]) {
     snprintf(g_log_path, sizeof(g_log_path), "%s/launcher.log", g_opt.log_dir);
     snprintf(g_pid_path, sizeof(g_pid_path), "%s/launcher.pid", g_opt.log_dir);
 
+    /* 开机自启时控制台是唯一"一定存在"的证据通道：先无条件留一行，
+     * 这样"开机到底有没有跑 launcher"不再靠猜日志文件。 */
+    console_note(
+        "start pid=%d list=%s log_dir=%s dry_run=%d msh_bg=%d\n", (int)getpid(),
+        g_opt.list_path, g_opt.log_dir, g_opt.dry_run, msh_bg);
+
     /* 单实例锁：双 launcher 会拉起两份独占 VICAP 的 payload。
      * RT-Smart 的第一个用户进程常拿到 PID 1。复位后旧 pid 文件中的
      * PID 可能仍是 1，而当前 launcher 也会是 1；同一 PID 不可能同时
@@ -626,8 +671,8 @@ int main(int argc, char* argv[]) {
     }
 
     llog(
-        "level=INFO module=launcher op=start list=%s log_dir=%s dry_run=%d\n",
-        g_opt.list_path, g_opt.log_dir, g_opt.dry_run);
+        "level=INFO module=launcher op=start list=%s log_dir=%s dry_run=%d msh_bg=%d\n",
+        g_opt.list_path, g_opt.log_dir, g_opt.dry_run, msh_bg);
 
     /* A running payload may keep the old FAT file read-locked.
      * Deployments can stage <list>.next; the next boot promotes it before
@@ -663,6 +708,15 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    /* /sdcard 与 /data 在 init 阶段挂载，自启命令与挂载没有严格先后保证：
+     * 清单在这里有限次等待，超时明确报错，不再静默退出。 */
+    if (wait_readable(g_opt.list_path, 15000) != 0) {
+        llog(
+            "level=ERROR module=launcher op=list_open code=not_ready path=%s\n",
+            g_opt.list_path);
+        console_note("清单 15s 内不可读: %s\n", g_opt.list_path);
+        return 1;
+    }
     fp = fopen(g_opt.list_path, "r");
     if (fp == NULL) {
         llog(

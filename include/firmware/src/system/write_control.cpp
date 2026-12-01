@@ -9,6 +9,7 @@
 #include <pthread.h>
 
 #include "write_pause.h"
+#include "system/thread_stack.hpp"
 
 namespace dart::platform {
 
@@ -18,7 +19,7 @@ bool WriteControl::start(const char* path) noexcept {
     std::strcpy(path_, path);
     paused_.store(dart_writes_paused(path_));
     running_.store(true);
-    if (::pthread_create(&thread_, nullptr, &WriteControl::entry, this) != 0) {
+    if (!start_thread(&thread_, &WriteControl::entry, this)) {
         running_.store(false);
         paused_.store(true);
         return false;

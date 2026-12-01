@@ -20,6 +20,15 @@ constexpr std::uint32_t bytes_per_pixel(PixelFormat format) noexcept {
     return format == PixelFormat::kRgb565 ? 2U : (format == PixelFormat::kRgb888 ? 3U : 1U);
 }
 
+/* 帧的硬件描述（可选）：把帧再交给硬件（2D CSC、VENC）时才需要。
+ * 只由相机交付池填写；检测器不读、也不应依赖它的语义。
+ * 物理地址与池号用来让下游把同一块内存直接送进硬件，避免整帧拷贝。 */
+struct FrameHardware {
+    std::uint64_t physical = 0;    /* 第一平面物理地址；0 表示没有硬件描述 */
+    std::uint32_t pool_id = 0;     /* 所属 VB 池（相机 2D 输出池） */
+    std::uint32_t coded_width = 0; /* 硬件可读的行像素数（16 对齐，>= width） */
+};
+
 /* 只读帧视图。stride 是**真实**行跨度：ISP 和 2D 引擎都会按对齐填充行尾，
  * 所以它可能大于 width * bytes_per_pixel(format)。消费者不得假设密集存储。
  *
@@ -38,6 +47,8 @@ public:
     bool source_pts_timebase_validated = false;
     /* 本机单调时钟的接收时刻，不是曝光时刻。 */
     std::chrono::microseconds received{};
+    /* 可选：让下游把帧直接送硬件。检测器不使用这些字段。 */
+    FrameHardware hardware{};
 
     std::uint32_t row_bytes() const noexcept { return width * bytes_per_pixel(format); }
 

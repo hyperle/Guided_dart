@@ -15,23 +15,37 @@
 
 namespace dart::recorder {
 
-// Lossless 8-bit grayscale, Up row filtering and RLE DEFLATE. All working memory
-// and the compressor state are allocated once, outside the capture loop.
+// Lossless 8-bit PNG, Up row filtering and RLE DEFLATE. All working memory and
+// the compressor state are allocated once, outside the capture loop. Two color
+// models share the same deflate state and container: grayscale (color type 0)
+// and RGB (color type 2). The RGB path expands RGB565 source rows in place, so
+// it never materializes a full RGB888 frame; only one reference row is kept for
+// the Up filter.
 class PngEncoder final {
 public:
     ~PngEncoder();
-    bool prepare(std::uint32_t width, std::uint32_t height) noexcept;
+    bool prepare(std::uint32_t width, std::uint32_t height, bool color = false) noexcept;
+    bool color() const noexcept { return color_; }
     std::size_t max_output_bytes() const noexcept { return capacity_; }
+    // Working memory owned after prepare(): raw filter buffer, output container
+    // and the color Up-filter reference row. Reported for the memory budget.
+    std::size_t memory_bytes() const noexcept { return raw_bytes_ + capacity_ + reference_bytes_; }
+    // Grayscale source rows (width bytes per row).
     std::span<const std::byte> encode(std::span<const std::byte> pixels, std::uint32_t stride = 0) noexcept;
+    // Color output from 8-bit gray or RGB565 source rows. `gray_source` selects
+    // the 1-byte-per-pixel interpretation (each sample drives R=G=B).
+    std::span<const std::byte> encode_color(
+        const std::byte* pixels, std::uint32_t stride, bool gray_source) noexcept;
 
 private:
     static void big_endian(std::uint8_t* out, std::uint32_t value) noexcept;
     static void chunk(std::uint8_t* out, const char* type, std::size_t size) noexcept;
+    std::span<const std::byte> finish() noexcept;
     z_stream stream_{};
-    bool initialized_ = false;
+    bool initialized_ = false, color_ = false;
     std::uint32_t width_ = 0, height_ = 0;
-    std::size_t row_bytes_ = 0, raw_bytes_ = 0, capacity_ = 0;
-    std::unique_ptr<std::uint8_t[]> raw_, png_;
+    std::size_t row_bytes_ = 0, raw_bytes_ = 0, capacity_ = 0, reference_bytes_ = 0;
+    std::unique_ptr<std::uint8_t[]> raw_, png_, reference_;
 };
 
 class BinaryEncoder final {
@@ -57,16 +71,18 @@ inline PngEncoder::~PngEncoder() {
         (void)::deflateEnd(&stream_);
 }
 
-inline bool PngEncoder::prepare(std::uint32_t width, std::uint32_t height) noexcept {
+inline bool PngEncoder::prepare(std::uint32_t width, std::uint32_t height, bool color) noexcept {
     if (initialized_)
         (void)::deflateEnd(&stream_);
     stream_ = {};
     initialized_ = false;
+    color_ = color;
     width_ = width;
     height_ = height;
     if (width == 0 || height == 0 || width > 16384 || height > 16384)
         return false;
-    row_bytes_ = static_cast<std::size_t>(width) + 1U;
+    const auto samples = color ? static_cast<std::size_t>(width) * 3U : std::size_t{width};
+    row_bytes_ = samples + 1U;
     raw_bytes_ = row_bytes_ * height;
     if (::deflateInit2(&stream_, Z_BEST_SPEED, Z_DEFLATED, 15, 8, Z_RLE) != Z_OK)
         return false;
@@ -74,7 +90,13 @@ inline bool PngEncoder::prepare(std::uint32_t width, std::uint32_t height) noexc
     capacity_ = static_cast<std::size_t>(::deflateBound(&stream_, raw_bytes_)) + 57U;
     raw_.reset(new (std::nothrow) std::uint8_t[raw_bytes_]);
     png_.reset(new (std::nothrow) std::uint8_t[capacity_]);
-    return raw_ && png_;
+    reference_bytes_ = color ? samples : 0U;
+    if (reference_bytes_ != 0U) {
+        reference_.reset(new (std::nothrow) std::uint8_t[reference_bytes_]());
+    } else {
+        reference_.reset();
+    }
+    return raw_ && png_ && (reference_bytes_ == 0U || reference_);
 }
 
 inline void PngEncoder::big_endian(std::uint8_t* out, std::uint32_t value) noexcept {
@@ -110,6 +132,57 @@ inline std::span<const std::byte> PngEncoder::encode(std::span<const std::byte> 
                 out[x] = static_cast<std::uint8_t>(row[x] - previous[x]);
         }
     }
+    return finish();
+}
+
+inline std::span<const std::byte> PngEncoder::encode_color(
+    const std::byte* pixels, std::uint32_t stride, bool gray_source) noexcept {
+    if (!raw_ || !png_ || !reference_ || pixels == nullptr || height_ == 0)
+        return {};
+    const auto source_row = gray_source ? std::size_t{width_} : std::size_t{width_} * 2U;
+    if (stride == 0) stride = static_cast<std::uint32_t>(source_row);
+    if (stride < source_row)
+        return {};
+    std::uint8_t* reference = reference_.get();
+    for (std::uint32_t y = 0; y < height_; ++y) {
+        auto* out = raw_.get() + static_cast<std::size_t>(y) * row_bytes_;
+        *out++ = 2; // PNG Up, same wrap-around subtraction as the gray path.
+        const auto* row = pixels + static_cast<std::size_t>(y) * stride;
+        if (gray_source) {
+            for (std::uint32_t x = 0; x < width_; ++x) {
+                const auto value = std::to_integer<std::uint8_t>(row[x]);
+                for (unsigned channel = 0; channel < 3U; ++channel) {
+                    const auto at = static_cast<std::size_t>(x) * 3U + channel;
+                    out[at] = static_cast<std::uint8_t>(value - reference[at]);
+                    reference[at] = value;
+                }
+            }
+            continue;
+        }
+        for (std::uint32_t x = 0; x < width_; ++x) {
+            /* RGB565 little-endian, channels expanded by bit replication as in
+             * recorder::pixels; the top 5/6 bits define the 8-bit value. */
+            const auto raw_value = static_cast<unsigned>(std::to_integer<unsigned>(row[x * 2U]))
+                                 | (std::to_integer<unsigned>(row[x * 2U + 1U]) << 8U);
+            const unsigned red = (raw_value >> 8U) & 0xF8U;
+            const unsigned green = (raw_value >> 3U) & 0xFCU;
+            const unsigned blue = (raw_value << 3U) & 0xF8U;
+            const std::uint8_t channels[3] = {
+                static_cast<std::uint8_t>(red | (red >> 5U)),
+                static_cast<std::uint8_t>(green | (green >> 6U)),
+                static_cast<std::uint8_t>(blue | (blue >> 5U))};
+            auto* at = reference + static_cast<std::size_t>(x) * 3U;
+            auto* target = out + static_cast<std::size_t>(x) * 3U;
+            for (unsigned channel = 0; channel < 3U; ++channel) {
+                target[channel] = static_cast<std::uint8_t>(channels[channel] - at[channel]);
+                at[channel] = channels[channel];
+            }
+        }
+    }
+    return finish();
+}
+
+inline std::span<const std::byte> PngEncoder::finish() noexcept {
     if (::deflateReset(&stream_) != Z_OK)
         return {};
     stream_.next_in = raw_.get();
@@ -122,8 +195,9 @@ inline std::span<const std::byte> PngEncoder::encode(std::span<const std::byte> 
     std::memcpy(png_.get(), "\x89PNG\r\n\x1a\n", 8);
     big_endian(png_.get() + 16, width_);
     big_endian(png_.get() + 20, height_);
-    png_[24] = 8;                       // bit depth
-    std::memset(png_.get() + 25, 0, 4); // grayscale, DEFLATE, filters, no interlace
+    png_[24] = 8;                                   // bit depth
+    png_[25] = static_cast<std::uint8_t>(color_ ? 2 : 0); // color type: RGB / grayscale
+    std::memset(png_.get() + 26, 0, 3);             // DEFLATE, adaptive filter, no interlace
     chunk(png_.get() + 8, "IHDR", 13);
     chunk(png_.get() + 33, "IDAT", compressed);
     chunk(png_.get() + 45 + compressed, "IEND", 0);

@@ -128,6 +128,12 @@ public:
     std::uint32_t raw_blobs = 0;        // Regions above the area floor, before color quality.
     std::uint32_t light_candidates = 0, armor_candidates = 0;
     std::uint32_t rejected_color = 0;   // Mean chroma below color.min_chroma.
+    /* 粗筛（凸包之前）判掉的区域：太小、或大到不可能是灯（整片反光/弥散光源）。 */
+    std::uint32_t rejected_tiny = 0, rejected_huge = 0;
+    /* 候选表已满，后续区域不再收集（不是错误：粗筛过的候选已经够用）。 */
+    std::uint32_t truncated = 0;
+    /* 单点噪声预筛跳过的种子（本行没有相邻采样点同色）。 */
+    std::uint32_t rejected_speckle = 0;
     std::uint32_t rejected_light_area = 0, rejected_light_shape = 0;
     std::uint32_t rejected_bar_shape = 0;
     std::uint32_t rejected_pair_color = 0, rejected_pair_geometry = 0, rejected_pair_lab = 0;
@@ -213,7 +219,12 @@ public:
         std::uint32_t min_area = 3;
         std::uint32_t far_area_threshold = 30;
         std::uint32_t far_size_px = 8;
-        std::uint32_t search_step = 2; // Seed stride of a full-frame acquisition scan.
+        /* 全画面捕获的种子步长：同一帧只扫 1/search_step 的行，相位按帧号轮换，
+         * 因此连续 search_step 帧覆盖完整画面（120 fps 下 step=3 ≈ 25 ms）。
+         * 板上实测：这颗核上扫描成本主要是把行读进内存带宽（1080×1280 RGB888，
+         * 每帧读 2.09 MB 约 4.2 ms），所以这个值是 120 fps 帧周期里最主要的旋钮。
+         * 连通域填充始终逐像素，降采样只影响种子位置，不改变候选形状。 */
+        std::uint32_t search_step = 3;
         std::uint32_t confirm_frames = 2;
         std::uint32_t far_confirm_frames = 3;
         float far_jump_k = 1.5F;
@@ -547,7 +558,7 @@ inline float Armor::GapColorFraction(
                 std::clamp(std::nearbyint(a.center.x + dx * t + a.axis.x * along), 0.0F, max_x));
             const auto y = static_cast<std::uint32_t>(
                 std::clamp(std::nearbyint(a.center.y + dy * t + a.axis.y * along), 0.0F, max_y));
-            if ((colors.classify(ColorTable::Rgb565(frame.row(y), x)) & bar_color) != 0)
+            if ((colors.classify(ColorTable::Pixel(frame, frame.row(y), x)) & bar_color) != 0)
                 ++matched;
         }
     }

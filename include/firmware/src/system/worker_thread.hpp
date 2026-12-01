@@ -3,6 +3,8 @@
 #include <cstddef>
 #include <pthread.h>
 
+#include "system/thread_stack.hpp"
+
 namespace dart::platform {
 
 /* 不抛异常的线程句柄。
@@ -28,7 +30,7 @@ public:
             return false;
         if (entry == nullptr)
             return false;
-        if (::pthread_create(&thread_, nullptr, entry, context) != 0)
+        if (!start_thread(&thread_, entry, context, kIoStackBytes))
             return false;
         started_ = true;
         return true;

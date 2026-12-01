@@ -42,14 +42,14 @@ typedef struct dart_capi_stats {
 } dart_capi_stats;
 
 extern int dart_capi_version(void);
-extern int dart_capi_open(uint32_t exposure_lines, uint32_t gain_milli, uint32_t acquire_timeout_ms);
+extern int dart_capi_open(uint32_t exposure_us, uint32_t gain_milli, uint32_t acquire_timeout_ms);
 extern int dart_capi_start(void);
 extern int dart_capi_stop(void);
 extern void dart_capi_close(void);
 extern int dart_capi_acquire(dart_capi_frame *out, uint32_t timeout_ms);
 extern int dart_capi_release(void);
-extern int dart_capi_set_exposure(uint32_t lines, uint32_t gain_milli);
-extern uint32_t dart_capi_exposure_lines(void);
+extern int dart_capi_set_exposure(uint32_t exposure_us, uint32_t gain_milli);
+extern uint32_t dart_capi_exposure_us(void);
 extern uint32_t dart_capi_gain_milli(void);
 extern void dart_capi_stats_get(dart_capi_stats *out);
 extern int dart_capi_last_native(void);
@@ -68,15 +68,15 @@ static mp_obj_t dart_version(void) {
 static MP_DEFINE_CONST_FUN_OBJ_0(dart_version_obj, dart_version);
 
 static mp_obj_t dart_open(size_t n_args, const mp_obj_t *pos_args, mp_map_t *kw_args) {
-    enum { ARG_exposure_lines, ARG_gain_milli, ARG_acquire_timeout_ms };
+    enum { ARG_exposure_us, ARG_gain_milli, ARG_acquire_timeout_ms };
     static const mp_arg_t allowed_args[] = {
-        { MP_QSTR_exposure_lines, MP_ARG_INT, { .u_int = 0 } },
+        { MP_QSTR_exposure_us, MP_ARG_INT, { .u_int = 0 } },
         { MP_QSTR_gain_milli, MP_ARG_INT, { .u_int = 0 } },
         { MP_QSTR_acquire_timeout_ms, MP_ARG_INT, { .u_int = 200 } },
     };
     mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
     mp_arg_parse_all_kw_array(n_args, pos_args, kw_args, MP_ARRAY_SIZE(allowed_args), allowed_args, args);
-    dart_check(dart_capi_open((uint32_t)args[ARG_exposure_lines].u_int,
+    dart_check(dart_capi_open((uint32_t)args[ARG_exposure_us].u_int,
                               (uint32_t)args[ARG_gain_milli].u_int,
                               (uint32_t)args[ARG_acquire_timeout_ms].u_int));
     return mp_const_none;
@@ -140,10 +140,10 @@ static mp_obj_t dart_set_exposure(mp_obj_t lines_obj, mp_obj_t gain_obj) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(dart_set_exposure_obj, dart_set_exposure);
 
-static mp_obj_t dart_exposure_lines(void) {
-    return mp_obj_new_int_from_uint(dart_capi_exposure_lines());
+static mp_obj_t dart_exposure_us(void) {
+    return mp_obj_new_int_from_uint(dart_capi_exposure_us());
 }
-static MP_DEFINE_CONST_FUN_OBJ_0(dart_exposure_lines_obj, dart_exposure_lines);
+static MP_DEFINE_CONST_FUN_OBJ_0(dart_exposure_us_obj, dart_exposure_us);
 
 static mp_obj_t dart_gain_milli(void) {
     return mp_obj_new_int_from_uint(dart_capi_gain_milli());
@@ -179,7 +179,7 @@ static const mp_rom_map_elem_t dart_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_acquire), MP_ROM_PTR(&dart_acquire_obj) },
     { MP_ROM_QSTR(MP_QSTR_release), MP_ROM_PTR(&dart_release_obj) },
     { MP_ROM_QSTR(MP_QSTR_set_exposure), MP_ROM_PTR(&dart_set_exposure_obj) },
-    { MP_ROM_QSTR(MP_QSTR_exposure_lines), MP_ROM_PTR(&dart_exposure_lines_obj) },
+    { MP_ROM_QSTR(MP_QSTR_exposure_us), MP_ROM_PTR(&dart_exposure_us_obj) },
     { MP_ROM_QSTR(MP_QSTR_gain_milli), MP_ROM_PTR(&dart_gain_milli_obj) },
     { MP_ROM_QSTR(MP_QSTR_stats), MP_ROM_PTR(&dart_stats_obj) },
     { MP_ROM_QSTR(MP_QSTR_last_native), MP_ROM_PTR(&dart_last_native_obj) },

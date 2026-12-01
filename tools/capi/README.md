@@ -41,12 +41,12 @@ cmake --build build-capi
 
 | 函数 | 说明 |
 |---|---|
-| `dart_capi_open(exposure_lines, gain_milli, acquire_timeout_ms)` | 打开相机并应用初始曝光/增益；`lines == 0` 保留驱动值 |
+| `dart_capi_open(exposure_us, gain_milli, acquire_timeout_ms)` | 打开相机并应用初始曝光/增益；曝光单位**微秒**，`0` 保留驱动值 |
 | `dart_capi_start()` / `dart_capi_stop()` | 采集线程启停；stop 前必须先归还借出的帧 |
 | `dart_capi_acquire(&frame, timeout_ms)` | 取一帧（pull），`timeout_ms == 0` 不等待 |
 | `dart_capi_release()` | 归还当前借出的帧（对应业务的租约析构） |
-| `dart_capi_set_exposure(lines, gain_milli)` | 写请求槽，下一帧生效；回读可能滞后一帧 |
-| `dart_capi_exposure_lines()` / `dart_capi_gain_milli()` | 回读当前生效值 |
+| `dart_capi_set_exposure(exposure_us, gain_milli)` | 写请求槽，下一帧生效；回读可能滞后一帧 |
+| `dart_capi_exposure_us()` / `dart_capi_gain_milli()` | 回读当前生效值（微秒 / milli） |
 | `dart_capi_stats_get(&stats)` | 业务的 `FrameStats` 原样映射 |
 | `dart_capi_close()` | 释放相机与硬件，可重复调用 |
 | `dart_capi_error_text(status)` / `dart_capi_last_native()` | 状态码词汇与厂商原生码 |
@@ -72,7 +72,7 @@ cmake --build build-capi
 import dart, image
 from media.display import Display
 
-dart.open(exposure_lines=400, gain_milli=1000, acquire_timeout_ms=200)
+dart.open(exposure_us=2500, gain_milli=1000, acquire_timeout_ms=200)
 dart.start()
 try:
     w, h, stride, buf = dart.acquire(timeout_ms=1000)
@@ -96,7 +96,7 @@ finally:
 `data_obj && alloc_type != ALLOC_REF` 时才拷贝。
 
 模块函数：`version / open / start / stop / close / acquire / release /
-set_exposure / exposure_lines / gain_milli / stats / last_native`。
+set_exposure / exposure_us / gain_milli / stats / last_native`。
 失败抛 `OSError(负状态码)`，异常文本取自 C ABI 的状态词汇。
 
 ## 固件接入

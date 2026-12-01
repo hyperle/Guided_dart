@@ -245,9 +245,10 @@ inline void BufferedStorage::write(Slot& slot) noexcept {
             event.file_bytes = images.record_bytes();
             (void)std::snprintf(
                 event.image_name.data(), event.image_name.size(), "%s", images.image_name());
+            /* 变长格式（逐帧 PNG）按上一帧大小预判：只在 remaining 恰好为 0 时
+             * 才停会让最后一帧整块超出会话上限。 */
             const auto remaining = storage_.session().file_limit_bytes() - images.bytes_written();
-            if (remaining == 0
-                || (!config_.variable_record_size() && remaining < images.record_bytes())) {
+            if (remaining == 0 || remaining < images.record_bytes()) {
                 status_.limit_ = true;
             }
         } else if (system_error == EFBIG) {

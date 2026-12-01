@@ -2,6 +2,9 @@
 # 颜色空间、目标、跟踪、检测都是 detector.cpp 调用的方法类，实现在各自头文件里。
 dart_add_cpp_library(dart_detection detector/detector.cpp)
 target_link_libraries(dart_detection PUBLIC dart_camera_types dart_platform Threads::Threads)
+# 全图扫描是这颗核上最热的循环：工具链默认 -Os 会关掉向量化与循环展开，
+# 只在这一个目标上抬到 -O2（板上实测扫描耗时与帧率直接相关）。
+target_compile_options(dart_detection PRIVATE -O2)
 
 # 队列与写盘都在 recorder.cpp 调用的方法类头文件里（frame_channel、buffered_storage）。
 dart_add_cpp_library(dart_recording recorder/recorder.cpp)

@@ -77,14 +77,14 @@ extern "C" {
 
 int dart_capi_version(void) { return DART_CAPI_VERSION; }
 
-int dart_capi_open(uint32_t exposure_lines, uint32_t gain_milli, uint32_t acquire_timeout_ms) {
+int dart_capi_open(uint32_t exposure_us, uint32_t gain_milli, uint32_t acquire_timeout_ms) {
     using namespace dart::capi;
     State& s = state();
     if (s.source != nullptr)
         return DART_E_BUSY;
 
     dart::camera::FrameOwnerConfig config{};
-    config.initial_exposure_lines = exposure_lines;
+    config.initial_exposure_us = exposure_us;
     config.initial_gain_milli = gain_milli;
     if (acquire_timeout_ms != 0U)
         config.acquire_timeout_ms = acquire_timeout_ms;
@@ -172,19 +172,19 @@ int dart_capi_release(void) {
     return DART_OK;
 }
 
-int dart_capi_set_exposure(uint32_t lines, uint32_t gain_milli) {
+int dart_capi_set_exposure(uint32_t exposure_us, uint32_t gain_milli) {
     dart::capi::State& s = dart::capi::state();
     if (s.source == nullptr)
         return DART_E_STATE;
-    if (lines == 0U)
+    if (exposure_us == 0U)
         return DART_E_ARGUMENT; /* 业务层用 0 表示"不请求"，这里视为调用错误 */
-    s.source->request_exposure(lines, gain_milli);
+    s.source->request_exposure(exposure_us, gain_milli);
     return DART_OK;
 }
 
-uint32_t dart_capi_exposure_lines(void) {
+uint32_t dart_capi_exposure_us(void) {
     const dart::capi::State& s = dart::capi::state();
-    return s.source != nullptr ? s.source->exposure_lines() : 0U;
+    return s.source != nullptr ? s.source->exposure_us() : 0U;
 }
 
 uint32_t dart_capi_gain_milli(void) {

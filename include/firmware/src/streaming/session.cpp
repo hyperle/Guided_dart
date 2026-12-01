@@ -20,6 +20,7 @@
 
 #include "camera/frame_view.hpp"
 #include "streaming/interface.hpp"
+#include "system/thread_stack.hpp"
 
 namespace dart::streaming {
 
@@ -63,7 +64,7 @@ bool Session::start_controlled(
     std::strcpy(config_path_, path);
     state_.store(State::kStarting);
     supervisor_running_.store(true);
-    const int result = pthread_create(&supervisor_, nullptr, &supervisor_entry, this);
+    const int result = platform::start_thread(&supervisor_, &supervisor_entry, this) ? 0 : 1;
     if (result != 0) {
         supervisor_running_.store(false);
         state_.store(State::kFailed);
@@ -233,7 +234,7 @@ bool Session::start_workers() noexcept {
     raw_pending_ = jpeg_pending_ = sending_ = -1;
     raw_busy_.fill(false);
     stopping_.store(false);
-    const int compressor_result = pthread_create(&compressor_, nullptr, &compress_entry, this);
+    const int compressor_result = platform::start_thread(&compressor_, &compress_entry, this) ? 0 : 1;
     if (compressor_result != 0) {
         set_error({Code::kThread, compressor_result});
         stop_workers();
@@ -241,7 +242,7 @@ bool Session::start_workers() noexcept {
         return false;
     }
     compressor_started_ = true;
-    const int sender_result = pthread_create(&sender_, nullptr, &send_entry, this);
+    const int sender_result = platform::start_thread(&sender_, &send_entry, this) ? 0 : 1;
     if (sender_result != 0) {
         set_error({Code::kThread, sender_result});
         stop_workers();

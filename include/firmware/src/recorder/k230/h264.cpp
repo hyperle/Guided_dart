@@ -1,6 +1,7 @@
 #include "recorder/k230/h264.hpp"
 
 #include <array>
+#include <chrono>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +12,7 @@
 #include <span>
 
 #include "recorder/encoding/pixels.hpp"
+#include "recorder/k230/csc_2d.hpp"
 
 #include "mpi_sys_api.h"
 #include "mpi_vb_api.h"
@@ -22,7 +24,9 @@ class H264Encoder final : public IVideoEncoder {
 public:
     ~H264Encoder() override { (void)close(); }
 
-    bool prepare(std::uint32_t width, std::uint32_t height, std::uint32_t fps) noexcept override {
+    bool prepare(std::uint32_t width, std::uint32_t height, std::uint32_t fps,
+                 std::uint32_t quality) noexcept override {
+        (void)quality; /* H.264 用码率控制，没有画质档位 */
         // A 1080p picture budget in either orientation; portrait 1080x1280 fits.
         // VENC itself rejects geometry it cannot encode when the channel is created.
         if (width == 0 || height == 0 || width > 1920 || height > 1920
@@ -108,12 +112,66 @@ public:
         return true;
     }
 
-    std::span<const std::byte> encode(const camera::FrameView& view) noexcept override {
+    /* 第一步：把这一帧读进编码器自己的缓冲（硬件 2D CSC 或 CPU 转换）。
+     * 返回 true 后调用方就可以归还相机租约。 */
+    bool absorb(const camera::FrameView& view) noexcept override {
+        sent_ready_ = false;
         if (!started_ || !view.valid() || view.width != width_ || view.height != height_
-            || (view.format != camera::PixelFormat::kY8 && view.format != camera::PixelFormat::kRgb565)) {
+            || (view.format != camera::PixelFormat::kY8
+                && view.format != camera::PixelFormat::kRgb565
+                && view.format != camera::PixelFormat::kRgb888)) {
             (void)fail("input_frame", EINVAL);
+            return false;
+        }
+        /* 有硬件描述时走 2D 硬件 CSC：CPU 不做颜色转换，2D 输出块直接给编码通道。 */
+        if (view.hardware.physical != 0 && absorb_hardware(view)) {
+            sent_ready_ = true;
+            return true;
+        }
+        sent_ready_ = absorb_cpu(view);
+        return sent_ready_;
+    }
+
+    /* 第二步：把吸收好的画面上编码通道并取回码流。不再接触相机内存。 */
+    std::span<const std::byte> encode() noexcept override {
+        if (!sent_ready_) {
+            (void)fail("encode_without_frame", EINVAL);
             return {};
         }
+        sent_ready_ = false;
+        const std::size_t bytes = send_and_drain(&pending_);
+        if (hardware_frame_.info.v_frame.phys_addr[0] != 0) {
+            csc_.release(hardware_frame_);
+            hardware_frame_ = Csc2d::Frame{};
+        }
+        return bytes != 0 ? std::span<const std::byte>{output_.get(), bytes}
+                          : std::span<const std::byte>{};
+    }
+
+private:
+    bool absorb_hardware(const camera::FrameView& view) noexcept {
+        if (!csc_ready_) {
+            if (csc_failed_) return false;
+            if (!csc_.prepare(stride_, height_)) {
+                csc_failed_ = true;
+                (void)fail("csc_prepare", errno);
+                return false;
+            }
+            csc_ready_ = true;
+        }
+        Csc2d::Frame frame{};
+        if (!csc_.convert(view, std::chrono::milliseconds{100}, frame)) {
+            (void)fail("csc_convert", errno);
+            if (!csc_.active()) csc_.reset();
+            return false;
+        }
+        /* 2D 输出块归编码器持有到 encode() 结束，相机租约在这之后即可归还。 */
+        hardware_frame_ = frame;
+        pending_ = frame.info;
+        return true;
+    }
+
+    bool absorb_cpu(const camera::FrameView& view) noexcept {
         auto* y = static_cast<std::uint8_t*>(input_);
         auto* uv = y + uv_offset_;
         const bool color = view.format == camera::PixelFormat::kRgb565;
@@ -130,7 +188,7 @@ public:
         if (const int flushed = kd_mpi_sys_mmz_flush_cache(
                 input_physical_, input_, static_cast<k_u32>(written)); flushed != 0) {
             (void)fail("input_flush", flushed);
-            return {};
+            return false;
         }
         k_video_frame_info frame{};
         frame.pool_id = input_pool_;
@@ -145,21 +203,25 @@ public:
         frame.v_frame.virt_addr[1] = frame.v_frame.virt_addr[0] + uv_offset_;
         frame.v_frame.pts = static_cast<k_u64>(view.received.count());
         frame.v_frame.time_ref = ++sequence_;
-        int rc = kd_mpi_venc_send_frame(channel_, &frame, 200);
-        if (rc != 0) { (void)fail("send_frame", rc); return {}; }
+        pending_ = frame;
+        return true;
+    }
+
+    /* 送一帧给编码通道并取回收到的全部码流包（SPS/PPS 在前，画面在后）。 */
+    std::size_t send_and_drain(const k_video_frame_info* frame) noexcept {
+        int rc = kd_mpi_venc_send_frame(channel_, const_cast<k_video_frame_info*>(frame), 200);
+        if (rc != 0) { (void)fail("send_frame", rc); return 0; }
         std::size_t bytes = 0;
-        // VENC may deliver SPS/PPS separately. Count a complete picture only
-        // after its non-header packet; never count codec headers as frames.
         for (unsigned batch = 0; batch < 8; ++batch) {
             k_venc_chn_status status{};
             rc = kd_mpi_venc_query_status(channel_, &status);
-            if (rc != 0) { (void)fail("query_stream", rc); return {}; }
+            if (rc != 0) { (void)fail("query_stream", rc); return 0; }
             std::array<k_venc_pack, 32> packs{};
             const k_u32 count = status.cur_packs != 0 ? status.cur_packs : 1U;
-            if (count > packs.size()) { (void)fail("packet_capacity", EOVERFLOW); return {}; }
+            if (count > packs.size()) { (void)fail("packet_capacity", EOVERFLOW); return 0; }
             k_venc_stream stream{packs.data(), count};
             rc = kd_mpi_venc_get_stream(channel_, &stream, 200);
-            if (rc != 0) { (void)fail("get_stream", rc); return {}; }
+            if (rc != 0) { (void)fail("get_stream", rc); return 0; }
             bool picture = false, ok = stream.pack_cnt <= packs.size();
             for (k_u32 i = 0; ok && i < stream.pack_cnt; ++i) {
                 const auto& pack = packs[i];
@@ -172,11 +234,11 @@ public:
                 picture = picture || pack.type != K_VENC_HEADER;
             }
             rc = kd_mpi_venc_release_stream(channel_, &stream);
-            if (!ok || rc != 0) { (void)fail("copy_release_stream", rc != 0 ? rc : EIO); return {}; }
-            if (picture) return {output_.get(), bytes};
+            if (!ok || rc != 0) { (void)fail("copy_release_stream", rc != 0 ? rc : EIO); return 0; }
+            if (picture) return bytes;
         }
         (void)fail("picture_missing", ETIMEDOUT);
-        return {};
+        return 0;
     }
 
 private:
@@ -206,6 +268,14 @@ private:
         return false;
     }
     bool close() noexcept {
+        /* 两段式之间的半成品先收尾：上一条 absorb 若还没 encode，2D 输出块
+         * 仍在编码器手上，拆通道前必须归还，否则 2D 池会被永久占住。 */
+        if (hardware_frame_.info.v_frame.phys_addr[0] != 0) {
+            csc_.release(hardware_frame_);
+            hardware_frame_ = Csc2d::Frame{};
+        }
+        sent_ready_ = false;
+        pending_ = k_video_frame_info{};
         if (started_) {
             const int rc = kd_mpi_venc_stop_chn(channel_);
             if (rc != 0) return fail("stop_channel", rc);
@@ -258,6 +328,13 @@ private:
     k_vb_blk_handle input_block_ = VB_INVALID_HANDLE;
     k_u32 input_pool_ = VB_INVALID_POOLID, stream_pool_ = VB_INVALID_POOLID, channel_ = 0;
     bool requested_ = false, attached_ = false, created_ = false, started_ = false;
+    /* 硬件 2D 通道：第一次拿到带硬件描述的帧时创建；失败时回退 CPU。 */
+    Csc2d csc_{};
+    bool csc_ready_ = false, csc_failed_ = false;
+    /* absorb() 与 encode() 之间的交接：待编码帧的描述与（硬件路径的）2D 输出块。 */
+    k_video_frame_info pending_{};
+    Csc2d::Frame hardware_frame_{};
+    bool sent_ready_ = false;
 };
 
 std::unique_ptr<IVideoEncoder> create_h264_encoder() noexcept {

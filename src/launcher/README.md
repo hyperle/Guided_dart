@@ -80,8 +80,22 @@ msh> /sdcard/app/launcher                 # 手动跑一次
 ```bash
 make menuconfig
 # RT-Smart Configuration
-#   Rtsmart auto execute command string = /sdcard/app/launcher
+#   Rtsmart auto execute command string = /sdcard/app/launcher &
 make && 烧录固件
+```
+
+末尾的 `&` 属于 msh，不属于路径：固件开了 `MSH_WAIT_LWP_FINISH`，不带 `&` 时
+`msh_exec` 会在 init 里一直等 lwp 结束（本 launcher 会一直等 payload，等于堵住开机），
+所以推荐带上。`msh_split` 只按空格/制表符切词，**`&` 仍会作为 argv 交给本程序**；
+launcher 把它当 msh 的标志忽略（`msh_bg=1` 会写进 `launcher.log` 和控制台），
+绝不会当成清单路径。`&` 只能出现在固件的自启命令里，不能写进 `startup.list`。
+
+自启命令写进固件才有意义：`make` 必须真的产出 `rtthread.bin` 与新镜像，
+`include/generated/autoconf.h` 有值不等于镜像里有值。烧录前核对：
+
+```bash
+grep -c "/sdcard/app/launcher" \
+  <SDK>/src/rtsmart/rtsmart/kernel/bsp/maix3/rtthread.bin   # 必须 >= 1
 ```
 
 之后迭代只替换 `/sdcard/app/` 下文件，重启生效。
@@ -94,7 +108,11 @@ secure boot 强制 `@preload`，此时本方案不可用。
 
 ## 常见问题
 
-- **开机没启动 launcher**：自启命令是不是 `@preload`；固件是不是 secure boot。
+- **开机没启动 launcher**：先看串口有没有 `[launcher] start ...`。
+  完全没有 → 固件里 `CONFIG_RTT_AUTO_EXEC_CMD` 是空的，或命令是 `@preload`、固件是
+  secure boot（空命令时 kernel 的 `if (cmd_length)` 直接跳过自启，SD 卡上放什么都没用）。
+- **日志报 `op=list_open code=open_failed path=&`**：旧版 launcher 把 msh 的 `&`
+  当成了清单路径。部署 v3 之后的 launcher 即可（本版本会忽略裸 `&`）。
 - **清单报 `op=parse code=extra_token`**：清单里还带着参数（v2 遗留），改成只留路径。
 - **报 `already_running`**：上一轮没退干净或残留 pid 文件；确认无在跑的 launcher/payload 后 `--force`。
 - **启动失败**：看 `launcher.log` 的 `op=precheck code=stat_failed`（路径/文件缺失）或

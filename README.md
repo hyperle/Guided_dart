@@ -34,10 +34,17 @@ RT-Smart 用户态（lwp），交叉编译出的静态 ELF 才能直接运行。
 
 ### 编译期固定的事实
 
-- 相机只有 SC132GS 一条路径：1080×1280@120 RAW10 → 在线 ISP → NONAI_2D 转
-  **1080×1280 RGB565**；型号、模式、几何、格式编译期固定，运行期不探测。
+- 相机只有 SC132GS 一条路径：1080×1280@120 RAW10 → 在线 ISP → **1080×1280 RGB888**
+  （VICAP 原生输出，不经 2D CSC）；型号、模式、几何、格式编译期固定，运行期不探测。
+- 通道缓冲 6 块由驱动自建（`buffer_pool_id` 会被忽略，见
+  [相机说明](include/firmware/src/camera/README.md)），用户态按帧物理地址惰性映射。
 - 交付池 4 槽（识别双缓冲 2 + 录像 1 + 推流 1）；识别处理完按"录像优先、其次
   推流、都不接就归还"转交，全链路不拷贝整帧、不做 CPU 颜色转换。
+- 板端实测（`k230d_rtos_dart_v1`，2026-11-30）：**采集交付 120 fps 无丢帧**
+  （`frames == attempts`，裸 dump 上限 120.7 fps），检测器 2.1 ms/帧（帧周期的 25%），
+  录像 30 fps 并行无丢写。颜色仍偏蓝（ISP 参数文件里的固定白平衡增益
+  `CManualWb` 还是 SDK 出厂值，蓝通道 2.51×）、彩灯识别未命中真实目标，
+  见相机说明的"白平衡与色彩"与"验证状态"。
 - 组件的集合、接线与参数都在编译期确定：开关与路径在 `src/app/config.hpp`，
   组件参数在各自的 `Config` 类型（`camera::FrameOwnerConfig`、`recorder::Config`、
   `component::ServoConfig`、`detection::Detect::Config`、`imu::OwnerConfig`）。
@@ -127,11 +134,18 @@ msh> /sdcard/app/dart_app                                # 手动跑：Ctrl-C �
 ```
 
 ```bash
-make menuconfig
+k230 make menuconfig        # 固件仓库；也可以在 SDK 里 make menuconfig
 # RT-Smart Configuration
-#   Rtsmart auto execute command string = /sdcard/app/launcher
-make && 烧录固件
+#   Rtsmart auto execute command string = /sdcard/app/launcher &
+k230 make && 烧录固件
 ```
+
+末尾 `&` 是 msh 的后台标记（固件开了 `MSH_WAIT_LWP_FINISH`，不带它 init 会等 launcher
+退出），`msh` 仍会把它作为 argv 传给程序，`launcher` 会忽略它而不是当清单路径。
+**配置里有值 ≠ 镜像里有值**：改完要让 `k230 make` 真的重编出 `rtthread.bin` 与新镜像，
+烧录前用 `grep -c "/sdcard/app/launcher" <SDK>/src/rtsmart/rtsmart/kernel/bsp/maix3/rtthread.bin`
+核对（必须 ≥ 1）；只有 `include/generated/autoconf.h` 变了、`images/` 是空的，
+说明编译没走完，开机不会有任何自启。
 
 之后日常迭代只替换 `/sdcard/app/` 下的 ELF，重启即生效。
 

@@ -7,6 +7,8 @@
 #include <thread>
 #include <utility>
 
+#include <sys/statvfs.h>
+
 #include "board/k230.hpp"
 #include "camera/interface.hpp"
 #include "imu/owner.hpp"
@@ -17,6 +19,7 @@
 #include "src/component.hpp"
 #include "src/app/frame_router.hpp"
 #include "system/launcher_exit.hpp"
+#include "system/memory_status.hpp"
 #include "system/run_control.hpp"
 #include "system/write_control.hpp"
 #include "wire/latest_slot.hpp"
@@ -25,18 +28,56 @@ namespace dart::app {
 
 using Clock = std::chrono::steady_clock;
 
-/* 录像配置：几何与输出目录来自编译期常量，其余沿用 recorder::Config 的默认值。
- * 这里只做装配，不复制参数真值。 */
-recorder::Config recording_config(std::uint32_t width, std::uint32_t height) noexcept {
-    recorder::Config cfg{};
-    cfg.width = width;
-    cfg.height = height;
-    cfg.output_directory = config::kRecordRoot;
-    cfg.video_encoder_factory = &board::create_video_encoder;
-    const std::string_view root{config::kRecordRoot};
-    if (root == "/data" || root.starts_with("/data/"))
-        cfg.max_storage_bytes = recorder::Config::kMaxStorageBytes;
-    return cfg;
+/* 容量预检：数据分区的真实剩余、会话上限与保留余量一起写清楚。
+ * 录像的容量保护是"会话上限 + 分区已用上限 + 保留余量"三层，这里把三层的
+ * 实际取值落到日志里，避免出了问题只能猜。 */
+void log_storage(logging::Logger& log, const char* root) noexcept {
+    struct statvfs storage {};
+    if (::statvfs(root, &storage) != 0) {
+        log.line(logging::Tag::kRecord,
+                 "level=ERROR module=recorder op=storage_preflight root=%s result=statvfs_failed "
+                 "action=no_capacity_guard\n",
+                 root);
+        return;
+    }
+    const auto block = storage.f_frsize != 0 ? storage.f_frsize : storage.f_bsize;
+    const auto total = static_cast<std::uint64_t>(storage.f_blocks) * block;
+    const auto free = static_cast<std::uint64_t>(storage.f_bavail) * block;
+    const auto used = total > free ? total - free : 0U;
+    const auto needed = config::kRecordSessionBytes + recorder::Config::kStorageReserveBytes;
+    log.line(
+        logging::Tag::kRecord,
+        "level=INFO module=recorder op=storage_preflight root=%s total=%llu free=%llu used=%llu "
+        "session_cap=%llu storage_cap=%llu reserve=%llu keep_sessions=%u verdict=%s\n",
+        root, static_cast<unsigned long long>(total), static_cast<unsigned long long>(free),
+        static_cast<unsigned long long>(used),
+        static_cast<unsigned long long>(config::kRecordSessionBytes),
+        static_cast<unsigned long long>(config::kRecordStorageBytes),
+        static_cast<unsigned long long>(recorder::Config::kStorageReserveBytes),
+        config::kRecordKeepSessions, free >= needed ? "ok" : "low");
+}
+
+/* 相机 bring-up 阶段：最后一条 stage 就是板上出事的位置。 */
+void camera_stage(void* context, const char* stage) noexcept {
+    static_cast<logging::Logger*>(context)->line(
+        logging::Tag::kCamera, "level=INFO module=camera op=bringup stage=%s\n", stage);
+}
+
+/* 内存实测：只报读数，不做预算判定（录像的真实占用由 `op=memory` 自己报）。 */
+void log_memory(
+    logging::Logger& log, const char* operation, const platform::MemoryInfo& memory) noexcept {
+    log.line(
+        logging::Tag::kApp,
+        "level=INFO module=app op=%s page_total=%llu page_free=%llu page_used=%llu "
+        "heap_total=%llu heap_free=%llu mmz_total=%llu mmz_used=%llu source=%s\n",
+        operation, static_cast<unsigned long long>(memory.page_total_bytes),
+        static_cast<unsigned long long>(memory.page_free_bytes),
+        static_cast<unsigned long long>(memory.page_used_bytes()),
+        static_cast<unsigned long long>(memory.heap_total_bytes),
+        static_cast<unsigned long long>(memory.heap_free_bytes),
+        static_cast<unsigned long long>(memory.mmz_total_bytes),
+        static_cast<unsigned long long>(memory.mmz_used_bytes),
+        memory.mmz_valid ? "mmz_ok" : "mmz_unknown");
 }
 
 class AppErrorHandler final : public wire::ErrorHandler {
@@ -140,7 +181,7 @@ void log_status(
     log.line(logging::Tag::kApp,
              "level=INFO module=app op=status frames=%llu timeouts=%llu exhausted=%llu "
              "dropped=%llu errors=%llu routed=%llu released=%llu servo_writes=%llu "
-             "rec_accepted=%llu rec_written=%llu imu_samples=%llu\n",
+             "rec_accepted=%llu rec_written=%llu imu_samples=%llu attempts=%llu\n",
              static_cast<unsigned long long>(frame_stats.frames),
              static_cast<unsigned long long>(frame_stats.timeouts),
              static_cast<unsigned long long>(frame_stats.exhausted),
@@ -151,7 +192,8 @@ void log_status(
              static_cast<unsigned long long>(servo.writes.load()),
              static_cast<unsigned long long>(recorder_stats.accepted),
              static_cast<unsigned long long>(recorder_stats.written),
-             static_cast<unsigned long long>(imu_stats.samples));
+             static_cast<unsigned long long>(imu_stats.samples),
+             static_cast<unsigned long long>(frame_stats.attempts));
     log.line(logging::Tag::kVision,
              "level=INFO module=vision op=status frames=%llu targets=%llu error=%d "
              "span_high_water=%u\n",
@@ -159,14 +201,47 @@ void log_status(
              static_cast<unsigned long long>(detector.targets.load()),
              detector.error.load(),
              static_cast<unsigned long long>(detector.span_high_water.load()));
+    /* 逐帧 PNG 的证据：bytes 是真正落盘的字节，buffer_full/io 用来区分
+     * "编码了但写不出去" 与 "根本没编码"。 */
     log.line(logging::Tag::kRecord,
              "level=INFO module=recorder op=status accepted=%llu written=%llu busy=%llu "
-             "timed_out=%llu stopped=%llu\n",
+             "timed_out=%llu stopped=%llu downsampled=%llu buffer_full=%llu buffer_dropped=%llu "
+             "write_fail=%llu bytes=%llu buffered=%u buffered_high=%u io_avg_us=%llu io_max_us=%llu "
+             "space_avg_us=%llu open_avg_us=%llu write_avg_us=%llu close_avg_us=%llu "
+             "copy_avg_us=%llu pack_avg_us=%llu\n",
              static_cast<unsigned long long>(recorder_stats.accepted),
              static_cast<unsigned long long>(recorder_stats.written),
              static_cast<unsigned long long>(recorder_stats.busy),
              static_cast<unsigned long long>(recorder_stats.timed_out),
-             static_cast<unsigned long long>(recorder_stats.stopped));
+             static_cast<unsigned long long>(recorder_stats.stopped),
+             static_cast<unsigned long long>(recorder_stats.downsampled),
+             static_cast<unsigned long long>(recorder_stats.buffer_dropped),
+             static_cast<unsigned long long>(recorder_stats.buffer_dropped),
+             static_cast<unsigned long long>(recorder_stats.write_fail),
+             static_cast<unsigned long long>(recorder_stats.bytes),
+             recorder_stats.buffered, recorder_stats.buffer_high_water,
+             static_cast<unsigned long long>(recorder_stats.write_attempts == 0
+                 ? 0
+                 : recorder_stats.io_total_us / recorder_stats.write_attempts),
+             static_cast<unsigned long long>(recorder_stats.io_max_us),
+             static_cast<unsigned long long>(recorder_stats.write_attempts == 0
+                 ? 0
+                 : recorder_stats.space_total_us / recorder_stats.write_attempts),
+             static_cast<unsigned long long>(recorder_stats.write_attempts == 0
+                 ? 0
+                 : recorder_stats.open_total_us / recorder_stats.write_attempts),
+             static_cast<unsigned long long>(recorder_stats.write_attempts == 0
+                 ? 0
+                 : recorder_stats.write_total_us / recorder_stats.write_attempts),
+             static_cast<unsigned long long>(recorder_stats.write_attempts == 0
+                 ? 0
+                 : recorder_stats.close_total_us / recorder_stats.write_attempts),
+             static_cast<unsigned long long>(recorder_stats.encode_attempts == 0
+                 ? 0
+                 : recorder_stats.buffer_copy_total_us / recorder_stats.encode_attempts),
+             static_cast<unsigned long long>(recorder_stats.encode_attempts == 0
+                 ? 0
+                 : recorder_stats.pack_total_us / recorder_stats.encode_attempts));
     log.end_batch();
 }
 
@@ -205,29 +280,13 @@ int main() {
     component::StreamingInstance streaming_instance{};
     component::DetectorInstance detector_instance{};
 
-    if (config::kEnableRecorder) {
-        auto recording = recording_config(camera::kFrameInfo.width, camera::kFrameInfo.height);
-        recorder_instance = component::create_recorder(recording, recorder_status, &writes, errors);
-        if (recorder_instance.component && recorder_instance.port) {
-            (void)router.attach(*recorder_instance.port);
-        } else {
-            log.line(logging::Tag::kRecord,
-                     "level=ERROR module=recorder op=create result=failed "
-                     "action=disable_record\n");
-        }
-    }
-
-    if (config::kEnableWifi) {
-        streaming_instance = component::create_streaming(
-            config::kWifiConfig, config::kWifiPauseFile, camera::kFrameInfo.width,
-            camera::kFrameInfo.height, &board::create_wifi_transport, errors);
-        if (streaming_instance.component && streaming_instance.port) {
-            (void)router.attach(*streaming_instance.port);
-        } else {
-            log.line(logging::Tag::kWifi,
-                     "level=ERROR module=wifi op=start result=failed action=disabled\n");
-        }
-    }
+    /* 装配前先记录一次内存实测。不做预算判定：录像申请不到内存时会在初始化
+     * 阶段失败并降级（`action=disable_record`），进程继续跑识别。 */
+    platform::MemoryInfo memory{};
+    const bool memory_known = platform::query_memory(memory);
+    log_memory(log, "mem_plan", memory);
+    if (config::kEnableRecorder)
+        log_storage(log, config::kRecordRoot);
 
     DetectionLog detection_log;
     const bool csv_open =
@@ -255,7 +314,14 @@ int main() {
 
     /* 相机配置保持组件默认值：曝光/增益/超时/连续错误上限都在
      * camera::FrameOwnerConfig 里，装配层不覆盖。 */
-    auto created_frames = camera::create_frame_owner(camera::FrameOwnerConfig{}, *consumer);
+    camera::FrameOwnerConfig frame_config{};
+    frame_config.trace = &camera_stage;
+    frame_config.trace_context = &log;
+    /* 2D 转换预算：探针用 1000 ms 一次成功，默认 20 ms 在冷启动首帧会被判超时
+     * （板上表现为 kd_mpi_nonai_2d_send_frame 返回 -1）。200 ms 仍在帧周期数倍内，
+     * 超时仍会被计入 timed_out 而不是永久阻塞。 */
+    frame_config.convert_timeout_ms = 200;
+    auto created_frames = camera::create_frame_owner(frame_config, *consumer);
     if (!created_frames) {
         log.line(logging::Tag::kCamera,
                  "level=ERROR module=camera op=create result=failed code=%d native=%d "
@@ -264,6 +330,32 @@ int main() {
         return 1;
     }
     std::unique_ptr<camera::FrameSource> frames = std::move(*created_frames);
+
+    if (config::kEnableRecorder) {
+        auto recording = config::kRecordingConfig;
+        recording.video_encoder_factory = &board::create_video_encoder;
+        recording.jpeg_encoder_factory = &board::create_jpeg_encoder;
+        recorder_instance = component::create_recorder(recording, recorder_status, &writes, errors);
+        if (recorder_instance.component && recorder_instance.port) {
+            (void)router.attach(*recorder_instance.port);
+        } else {
+            log.line(logging::Tag::kRecord,
+                     "level=ERROR module=recorder op=create result=failed "
+                     "action=disable_record\n");
+        }
+    }
+
+    if (config::kEnableWifi) {
+        streaming_instance = component::create_streaming(
+            config::kWifiConfig, config::kWifiPauseFile, camera::kFrameInfo.width,
+            camera::kFrameInfo.height, &board::create_wifi_transport, errors);
+        if (streaming_instance.component && streaming_instance.port) {
+            (void)router.attach(*streaming_instance.port);
+        } else {
+            log.line(logging::Tag::kWifi,
+                     "level=ERROR module=wifi op=start result=failed action=disabled\n");
+        }
+    }
 
     std::unique_ptr<imu::IImu> imu_device;
     if (config::kEnableImu)
@@ -325,6 +417,18 @@ int main() {
         if (component != nullptr)
             (void)component->start();
     }
+
+    /* 分配完成后的实测：此时录像工作区与槽位都已落地，差值就是真实占用。 */
+    if (memory_known) {
+        platform::MemoryInfo measured{};
+        if (platform::query_memory(measured))
+            log_memory(log, "mem_measured", measured);
+    }
+    const auto recorder_memory = recorder_status.memory();
+    log.line(logging::Tag::kRecord,
+             "level=INFO module=recorder op=memory workspace=%zu slot=%zu slots=%u total=%zu\n",
+             recorder_memory.workspace_bytes, recorder_memory.slot_bytes, recorder_memory.slots,
+             recorder_memory.workspace_bytes + recorder_memory.slot_bytes * recorder_memory.slots);
 
     log.line(logging::Tag::kApp,
              "level=INFO module=app op=start camera=1 vision=%d servo=%d recorder=%d "

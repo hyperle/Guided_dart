@@ -8,6 +8,8 @@
 #include <pthread.h>
 #include <thread>
 
+#include "system/thread_stack.hpp"
+
 namespace dart::wire {
 
 // First step failure of one component. Strings are static storage; the
@@ -81,7 +83,7 @@ public:
         if (passive_)
             return true;
         stopping_.store(false, std::memory_order_release);
-        if (::pthread_create(&worker_, nullptr, &Component::entry, this) != 0) {
+        if (!platform::start_thread(&worker_, &Component::entry, this)) {
             (void)fail("start", "pthread_create failed", 0);
             return false;
         }

@@ -79,8 +79,11 @@ public:
         : config_(config)
         , session_(session) {}
     void reset() noexcept;
-    bool png_path(
-        std::uint64_t index, char* path, std::size_t path_size, char* name,
+    /* 逐帧文件名：img/bXXXXXXX/XXXXXXX/XXXXXXXX<ext>。
+     * 8 位数字 + 扩展名是 FAT 的 8.3 短名，目录里文件再多也不会退化成
+     * 长名别名的反复查找。ext 传 ".png" / ".jpg"。 */
+    bool frame_path(
+        std::uint64_t index, const char* extension, char* path, std::size_t path_size, char* name,
         std::size_t name_size) noexcept;
     bool space_available(std::size_t bytes) noexcept;
 
@@ -177,7 +180,8 @@ inline bool Session::recorder_file_name(const char* name, bool image) noexcept {
         || std::strcmp(name, "recording.dbv") == 0 || std::strcmp(name, "recording.pngs") == 0
         || std::strcmp(name, "recording.h264") == 0)
         return true;
-    if (std::strlen(name) == 12 && std::strcmp(name + 8, ".png") == 0) {
+    if (std::strlen(name) == 12
+        && (std::strcmp(name + 8, ".png") == 0 || std::strcmp(name + 8, ".jpg") == 0)) {
         for (unsigned i = 0; i < 8; ++i)
             if (name[i] < '0' || name[i] > '9')
                 return false;
@@ -439,7 +443,9 @@ inline bool Session::open() noexcept {
     const int stream_n = std::snprintf(
         image_path_, sizeof(image_path_), "%s/%s", image_dir_,
         config_.image_format == ImageFormat::kH264 ? "recording.h264"
-        : config_.image_format == ImageFormat::kPng   ? "."
+        : config_.image_format == ImageFormat::kPng || config_.image_format == ImageFormat::kPngColor
+              || config_.image_format == ImageFormat::kJpeg
+            ? "."
         : config_.image_format == ImageFormat::kPngStream ? "recording.pngs"
         : config_.image_format == ImageFormat::kDbv ? "recording.dbv"
         : config_.image_format == ImageFormat::kPbm ? "recording.pbm"
@@ -477,8 +483,8 @@ inline bool ImageFiles::mkdir_if_needed(const char* path) noexcept {
     return ::stat(path, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
-inline bool ImageFiles::png_path(
-    std::uint64_t index, char* path, std::size_t path_size, char* name,
+inline bool ImageFiles::frame_path(
+    std::uint64_t index, const char* extension, char* path, std::size_t path_size, char* name,
     std::size_t name_size) noexcept {
     // Bound FAT directory size and lookup cost even for highly compressible frames.
     if (index == 0 || index > 99'999'999) {
@@ -496,8 +502,8 @@ inline bool ImageFiles::png_path(
     // Eight digits plus extension is a native FAT 8.3 name. A shared long
     // prefix would force repeated short-name alias searches for every file.
     const int n = std::snprintf(
-        name, name_size, "img/b%07llu/p%07llu/%08llu.png", bucket, group,
-        static_cast<unsigned long long>(index));
+        name, name_size, "img/b%07llu/p%07llu/%08llu%s", bucket, group,
+        static_cast<unsigned long long>(index), extension);
     const int f = std::snprintf(path, path_size, "%s/%s", session_.directory(), name);
     if (b <= 0 || static_cast<std::size_t>(b) >= sizeof(bucket_path) || p <= 0
         || static_cast<std::size_t>(p) >= sizeof(part) || n <= 0
@@ -516,7 +522,9 @@ inline bool ImageFiles::png_path(
 
 inline bool ImageFiles::space_available(std::size_t bytes) noexcept {
     constexpr std::uint64_t guard = 1024U * 1024U;
-    const bool continuous = config_.image_format != ImageFormat::kPng;
+    const bool continuous = config_.image_format != ImageFormat::kPng
+        && config_.image_format != ImageFormat::kPngColor
+        && config_.image_format != ImageFormat::kJpeg;
     const auto charge = continuous ? static_cast<std::uint64_t>(bytes)
                                    : std::max<std::uint64_t>(bytes + guard, guard * 2U);
     if (space_checks_remaining_ > 0 && space_budget_ >= charge) {
@@ -644,7 +652,10 @@ public:
     std::uint64_t close_us() const noexcept { return close_us_; }
 
 private:
-    bool write_png(std::span<const std::byte> pixels, std::uint64_t index) noexcept;
+    /* 逐帧文件写入（PNG / JPEG 共用）：一帧一个文件，写完立刻关闭，
+     * MTP 只读取得到已关闭的文件。 */
+    bool write_frame(std::span<const std::byte> encoded, std::uint64_t index,
+                     const char* extension) noexcept;
     bool write_png_stream(std::span<const std::byte> pixels) noexcept;
     static bool write_all(int fd, const void* data, std::size_t size) noexcept;
     bool write_binary(std::span<const std::byte> pixels) noexcept;
@@ -675,7 +686,9 @@ inline bool ImageWriter::prepare(std::size_t frame_bytes) noexcept {
         : std::snprintf(header, sizeof(header), "P5\n%u %u\n255\n", config_.width, config_.height);
     if (length <= 0 || static_cast<std::size_t>(length) >= sizeof(header)) return false;
     fixed_record_bytes_ = static_cast<std::size_t>(length) + payload_bytes();
-    if (config_.image_format != ImageFormat::kPng && config_.image_format != ImageFormat::kPngStream) {
+    if (config_.image_format != ImageFormat::kPng && config_.image_format != ImageFormat::kPngColor
+        && config_.image_format != ImageFormat::kJpeg
+        && config_.image_format != ImageFormat::kPngStream) {
         file_buffer_.reset(new (std::nothrow) char[kFileBufferBytes]);
         return file_buffer_ != nullptr;
     }
@@ -715,7 +728,8 @@ inline bool ImageWriter::open(RecorderError& error) noexcept {
         (void)std::snprintf(image_name_, sizeof(image_name_), "img/recording.pngs");
         return true;
     }
-    if (config_.image_format == ImageFormat::kPng)
+    if (config_.image_format == ImageFormat::kPng || config_.image_format == ImageFormat::kPngColor
+        || config_.image_format == ImageFormat::kJpeg)
         return true;
     if (record_bytes() > session_.file_limit_bytes()) {
         errno = ENOSPC;
@@ -802,7 +816,8 @@ inline bool ImageWriter::write_png_stream(std::span<const std::byte> encoded) no
     return true;
 }
 
-inline bool ImageWriter::write_png(std::span<const std::byte> encoded, std::uint64_t index) noexcept {
+inline bool ImageWriter::write_frame(
+    std::span<const std::byte> encoded, std::uint64_t index, const char* extension) noexcept {
     const auto encoded_at = std::chrono::steady_clock::now();
     const auto io_begin = encoded_at;
     if (encoded.empty()) {
@@ -819,7 +834,7 @@ inline bool ImageWriter::write_png(std::span<const std::byte> encoded, std::uint
     space_us_ = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(space_end - io_begin).count());
     char path[Session::kMaxPath]{};
-    if (!files_.png_path(index, path, sizeof(path), image_name_, sizeof(image_name_)))
+    if (!files_.frame_path(index, extension, path, sizeof(path), image_name_, sizeof(image_name_)))
         return false;
     const int file = ::open(path, O_WRONLY | O_CREAT | O_EXCL, 0666);
     if (file < 0)
@@ -906,7 +921,10 @@ inline bool ImageWriter::write_encoded(const EncodedImage& image, std::uint64_t 
     if (!image.valid()) { errno = EIO; return false; }
     if (config_.image_format == ImageFormat::kDbv) return write_binary(image.pixels);
     if (config_.image_format == ImageFormat::kPngStream) return write_png_stream(image.pixels);
-    if (config_.image_format == ImageFormat::kPng) return write_png(image.pixels, index);
+    if (config_.image_format == ImageFormat::kPng || config_.image_format == ImageFormat::kPngColor)
+        return write_frame(image.pixels, index, ".png");
+    if (config_.image_format == ImageFormat::kJpeg)
+        return write_frame(image.pixels, index, ".jpg");
     if (file_ == nullptr) { errno = EBADF; return false; }
     if (image.size() > session_.file_limit_bytes() - bytes_written_) { errno = EFBIG; return false; }
     const auto begin = std::chrono::steady_clock::now();

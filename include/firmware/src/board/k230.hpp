@@ -18,6 +18,9 @@ struct ImuDeviceConfig {
 };
 
 std::unique_ptr<recorder::IVideoEncoder> create_video_encoder() noexcept;
+
+/* 逐帧 JPEG（硬件 VENC MJPEG）编码器。录制格式为 kJpeg 时使用。 */
+std::unique_ptr<recorder::IVideoEncoder> create_jpeg_encoder() noexcept;
 std::unique_ptr<streaming::ITransport> create_wifi_transport() noexcept;
 std::expected<std::unique_ptr<pwm::IPwm>, pwm::Error> create_pwm() noexcept;
 std::unique_ptr<imu::IImu> create_imu_device(

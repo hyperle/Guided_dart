@@ -20,6 +20,12 @@ static Rgb expand(const std::byte* pixel) noexcept {
             static_cast<int>(b | (b >> 5U))};
 }
 
+/* RGB888（VICAP 原始帧）逐像素展开。 */
+static Rgb expand888(const std::byte* pixel) noexcept {
+    return {std::to_integer<int>(pixel[0]), std::to_integer<int>(pixel[1]),
+            std::to_integer<int>(pixel[2])};
+}
+
 static std::uint8_t clamp8(int value) noexcept {
     return static_cast<std::uint8_t>(value < 0 ? 0 : (value > 255 ? 255 : value));
 }
@@ -146,6 +152,13 @@ void to_luma(const camera::FrameView& view, std::byte* luma) noexcept {
             std::memcpy(out, row, view.width);
             continue;
         }
+        if (view.format == camera::PixelFormat::kRgb888) {
+            for (std::uint32_t x = 0; x < view.width; ++x) {
+                const Rgb c = expand888(row + 3U * x);
+                out[x] = std::byte(static_cast<std::uint8_t>((c.r * 38 + c.g * 75 + c.b * 15) >> 7));
+            }
+            continue;
+        }
 #if defined(__riscv_vector)
         if (aligned(view)) {
             luma_row_rvv(words(row), reinterpret_cast<std::uint8_t*>(out), view.width);
@@ -171,6 +184,22 @@ void to_nv12(const camera::FrameView& view, std::uint8_t* y_plane, std::uint32_t
             std::memcpy(y0, top, view.width);
             std::memcpy(y1, bottom, view.width);
             std::memset(uv, 128, view.width);
+            continue;
+        }
+        if (view.format == camera::PixelFormat::kRgb888) {
+            for (std::uint32_t x = 0; x < view.width; x += 2U) {
+                const Rgb a = expand888(top + 3U * x), b = expand888(top + 3U * (x + 1U));
+                const Rgb c = expand888(bottom + 3U * x), d = expand888(bottom + 3U * (x + 1U));
+                y0[x] = limited_y(a);
+                y0[x + 1U] = limited_y(b);
+                y1[x] = limited_y(c);
+                y1[x + 1U] = limited_y(d);
+                const int r = (a.r + b.r + c.r + d.r + 2) >> 2;
+                const int g = (a.g + b.g + c.g + d.g + 2) >> 2;
+                const int bl = (a.b + b.b + c.b + d.b + 2) >> 2;
+                uv[x] = clamp8(((-38 * r - 74 * g + 112 * bl + 128) >> 8) + 128);
+                uv[x + 1U] = clamp8(((112 * r - 94 * g - 18 * bl + 128) >> 8) + 128);
+            }
             continue;
         }
 #if defined(__riscv_vector)

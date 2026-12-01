@@ -8,6 +8,10 @@
 #include <algorithm>
 #include <new>
 
+/* `camera::WhiteBalance` / `camera::FrameView` / `PixelFormat` 的唯一定义都在相机契约里，
+ * 这里只引用不重定义：同名的第二份定义会让包含两条头文件的 TU 直接编译失败。 */
+#include "camera/interface.hpp"
+
 namespace dart::detection {
 
 // Named color profiles. Masks select several profiles at once, one bit each.
@@ -47,15 +51,28 @@ struct LabRange {
     float centrality(Lab lab) const noexcept;
 };
 
-// Per-pixel color evidence for RGB565 frames. Prepare() fills two lookup
-// tables (64 KiB profile masks, 192 KiB Lab values); the frame path only reads.
+// Per-pixel color evidence. Prepare() fills two lookup tables and the frame
+// path only reads them.
+//
+// 掩码表按 **RGB444**（12 bit）索引，4096 × 1 B = 4 KiB，正好驻留 L1。
+// 板上实测（2026-11-30，1080×1280 RGB888，全图 step=2）：按 RGB565 的 16 bit
+// 索引查 64 KiB 表时，全帧扫描 11.5 ms/帧（远超声振 8.33 ms 的帧周期），
+// 瓶颈就是每像素一次 64 KiB 随机查表（L1 命中率极低）；同一份代码改用
+// 4 KiB 表后每像素只需一次 L1 命中。
+//
+// 代价是颜色量化到每通道 4 bit：表项取桶中心（r4<<4|8）的 Lab 做判定。
+// 阈值取的是 LED 灯条的宽色域，4 bit 量化不会改变"这是不是绿色灯"的判断。
 class ColorTable {
 public:
+    static constexpr std::uint32_t kIndexBits = 12U;
+    static constexpr std::uint32_t kIndexCount = 1U << kIndexBits;
     struct Config {
         // A blob's mean Lab needs at least this sqrt(a*a + b*b); white
         // highlights pass most L ranges but are no evidence of a color.
         float min_chroma = 10.0F;
-        // Defaults from the SC132GS AWB 480x640 tuning; calibrate on the target.
+        /* 480x640 实拍调参得到的初始值（那一版相机 AWB 是开的）。当前 ISP 走固定
+         * CManualWb、识别侧白平衡为中性，所以这套阈值只对应"ISP 原始色偏"；
+         * 重新标定白平衡、换镜头/光源或改曝光后必须重测，见 detector/README.md。 */
         std::array<LabRange, kColorCount> ranges{{
             {56, 96, -83, -43, 7, 47},  // green
             {15, 100, 20, 127, 0, 127}, // red
@@ -64,12 +81,35 @@ public:
     };
 
     static bool ValidConfig(const Config& config) noexcept;
-    // Returns false when the tables cannot be allocated.
-    bool Prepare(const Config& config) noexcept;
+    /* 按固定白平衡增益建表：先把桶中心 RGB 缩放到等效中性，再换算 Lab。
+     * 校正因此是零成本的（表只建一次），识别看到的是"已白平衡"的颜色。 */
+    bool Prepare(const Config& config, const camera::WhiteBalance& white = {}) noexcept;
     bool prepared() const noexcept { return masks_ != nullptr; }
 
-    ColorMask classify(std::uint16_t pixel) const noexcept { return masks_[pixel]; }
-    const std::int8_t* lab(std::uint16_t pixel) const noexcept { return &labs_[pixel * 3U]; }
+    /* RGB888 → RGB444 掩码索引。热路径用的就是这个算术，不含查表。 */
+    static std::uint32_t index888(unsigned r, unsigned g, unsigned b) noexcept {
+        return ((r >> 4U) << 8U) | ((g >> 4U) << 4U) | (b >> 4U);
+    }
+    /* RGB565 → 同一索引（与 5/6/5 位的高 4 位一致）。 */
+    static std::uint32_t index565(std::uint16_t pixel) noexcept {
+        const unsigned r5 = (pixel >> 11U) & 0x1FU, g6 = (pixel >> 5U) & 0x3FU, b5 = pixel & 0x1FU;
+        return ((r5 >> 1U) << 8U) | ((g6 >> 2U) << 4U) | (b5 >> 1U);
+    }
+
+    ColorMask classify(std::uint16_t pixel) const noexcept { return masks_[index565(pixel)]; }
+    ColorMask classify888(unsigned r, unsigned g, unsigned b) const noexcept {
+        return masks_[index888(r, g, b)];
+    }
+    const std::uint8_t* masks() const noexcept { return masks_.get(); }
+    /* Lab 同样按 RGB444 索引：12 KiB，连通域逐像素累加 Lab 时命中 L1。
+     * 之前用 16 bit 索引（192 KiB），每像素一次随机查表，是候选一多就慢的
+     * 主要原因（板上 1 万个候选时 fill=50 ms/帧）。 */
+    const std::int8_t* lab(std::uint16_t pixel) const noexcept {
+        return &labs_[index565(pixel) * 3U];
+    }
+    const std::int8_t* lab888(unsigned r, unsigned g, unsigned b) const noexcept {
+        return &labs_[index888(r, g, b) * 3U];
+    }
     const Config& config() const noexcept { return config_; }
     const LabRange& range(Color color) const noexcept {
         return config_.ranges[static_cast<std::size_t>(color)];
@@ -84,10 +124,24 @@ public:
             | std::to_integer<std::uint16_t>(row[2U * x + 1U]) << 8U);
     }
 
+    /* RGB888 行（VICAP 原始帧）按 R>>3/G>>2/B>>3 压成 RGB565 查表索引。 */
+    static std::uint16_t Rgb888(const std::byte* row, std::uint32_t x) noexcept {
+        const auto r = std::to_integer<unsigned>(row[3U * x + 0U]);
+        const auto g = std::to_integer<unsigned>(row[3U * x + 1U]);
+        const auto b = std::to_integer<unsigned>(row[3U * x + 2U]);
+        return static_cast<std::uint16_t>(((r >> 3U) << 11U) | ((g >> 2U) << 5U) | (b >> 3U));
+    }
+
+    /* 按帧格式取 RGB565 索引：相机直接交付 RGB888 时省掉一次 CPU 转换。 */
+    static std::uint16_t Pixel(
+        const camera::FrameView& frame, const std::byte* row, std::uint32_t x) noexcept {
+        return frame.format == camera::PixelFormat::kRgb888 ? Rgb888(row, x) : Rgb565(row, x);
+    }
+
 private:
     Config config_{};
-    std::unique_ptr<ColorMask[]> masks_{};
-    std::unique_ptr<std::int8_t[]> labs_{};
+    std::unique_ptr<ColorMask[]> masks_{}; // RGB444 → 颜色位，4 KiB
+    std::unique_ptr<std::int8_t[]> labs_{}; // RGB444 → Lab，12 KiB（仅连通域求均值）
 };
 
 
@@ -110,26 +164,44 @@ inline bool ColorTable::ValidConfig(const Config& config) noexcept {
                        [](const LabRange& range) { return range.valid(); });
 }
 
-inline bool ColorTable::Prepare(const Config& config) noexcept {
+inline bool ColorTable::Prepare(const Config& config, const camera::WhiteBalance& white) noexcept {
     if (!masks_)
-        masks_.reset(new (std::nothrow) ColorMask[1U << 16U]);
+        masks_.reset(new (std::nothrow) ColorMask[kIndexCount]);
     if (!labs_)
-        labs_.reset(new (std::nothrow) std::int8_t[(1U << 16U) * 3U]);
+        labs_.reset(new (std::nothrow) std::int8_t[kIndexCount * 3U]);
     if (!masks_ || !labs_) {
         masks_.reset();
         labs_.reset();
         return false;
     }
     config_ = config;
-    for (std::uint32_t pixel = 0; pixel < (1U << 16U); ++pixel) {
-        const auto lab = ToLab(static_cast<std::uint16_t>(pixel));
-        std::copy(lab.begin(), lab.end(), &labs_[pixel * 3U]);
-        const Lab value{static_cast<float>(lab[0]), static_cast<float>(lab[1]), static_cast<float>(lab[2])};
-        ColorMask mask = 0;
-        for (std::size_t color = 0; color < kColorCount; ++color)
-            if (config_.ranges[color].contains(value))
-                mask |= static_cast<ColorMask>(1U << color);
-        masks_[pixel] = mask;
+    /* 掩码表与 Lab 表都按 RGB444 索引：每项用桶中心的 RGB888（r4<<4|8）判定。 */
+    for (std::uint32_t r4 = 0; r4 < 16U; ++r4) {
+        for (std::uint32_t g4 = 0; g4 < 16U; ++g4) {
+            for (std::uint32_t b4 = 0; b4 < 16U; ++b4) {
+                /* 桶中心的 RGB888 → 固定白平衡 → 再压回 RGB565 供 ToLab 使用。
+                 * 白平衡必须在量化成 Lab 之前施加：这样 4 bit 桶与 16 bit 像素
+                 * 两条路径看到的是同一个"已校正"颜色。 */
+                const auto clamp8 = [](float value) {
+                    const float scaled = value < 0.0F ? 0.0F : value;
+                    return static_cast<std::uint32_t>(scaled > 255.0F ? 255.0F : scaled + 0.5F);
+                };
+                const std::uint32_t r8 = clamp8(static_cast<float>((r4 << 4U) | 8U) * white.r);
+                const std::uint32_t g8 = clamp8(static_cast<float>((g4 << 4U) | 8U) * white.g);
+                const std::uint32_t b8 = clamp8(static_cast<float>((b4 << 4U) | 8U) * white.b);
+                const auto lab = ToLab(static_cast<std::uint16_t>(
+                    ((r8 >> 3U) << 11U) | ((g8 >> 2U) << 5U) | (b8 >> 3U)));
+                const Lab value{static_cast<float>(lab[0]), static_cast<float>(lab[1]),
+                                static_cast<float>(lab[2])};
+                ColorMask mask = 0;
+                for (std::size_t color = 0; color < kColorCount; ++color)
+                    if (config_.ranges[color].contains(value))
+                        mask |= static_cast<ColorMask>(1U << color);
+                const std::uint32_t index = (r4 << 8U) | (g4 << 4U) | b4;
+                masks_[index] = mask;
+                std::copy(lab.begin(), lab.end(), &labs_[index * 3U]);
+            }
+        }
     }
     return true;
 }

@@ -29,7 +29,7 @@
     "third_party/": true
   },
   "python.analysis.extraPaths": [
-    "/home/hyperlee/.kendryte/k230_canmv_stubs/d66a9d39bfcaac7da7284d8cfb5b70ad98b77de0"
+    "/home/hyperlee/.kendryte/k230_canmv_stubs/dad9f9fb40eae284221534affabb065ae24d2d62"
   ],
   "python.analysis.stubPath": "/home/hyperlee/.kendryte/k230_canmv_pylance/0908f139a3aa00b8/typings",
   "python.analysis.diagnosticSeverityOverrides": {

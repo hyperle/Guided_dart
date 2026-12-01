@@ -5,7 +5,7 @@
 
 与旧脚本的差异，全部是能力取舍而不是口味：
 
-1. **曝光单位是行数**（`dart_app --exposure` 同义），增益用 milli（1000 = 1.0x）。
+1. **曝光单位是微秒**（物理量；驱动内部按行量化，本传感器 1 行 = 6.1728 µs），增益用 milli（1000 = 1.0x）。
    业务层的曝光接口只有行数，微秒换算需要 ISP 单行曝光时间，本封装不提供。
 2. **预览走 `Display.show_image`**，不是旧脚本的 `bind_layer(chn=2)`。后者需要固件
    媒体图的源描述符，只有 CanMV 自己的 `sensor` 模块能生产；我们的通道在 C 封装里。
@@ -28,7 +28,7 @@ from media.display import Display
 
 # ---------------- 运行前修改这一段 ----------------
 
-EXPOSURE_LINES = 400             # 行数；0 表示保留驱动初始化值
+EXPOSURE_US = 2500               # 微秒（≈旧的 400 行）；0 表示保留驱动初始化值
 GAIN_MILLI = 1000                # 1000 = 1.0x，上限 28546
 FRAME_TIMEOUT_MS = 1000
 ACQUIRE_TIMEOUT_MS = 200
@@ -71,8 +71,8 @@ GEOMETRY = Geometry()
 
 
 def validate_config():
-    if EXPOSURE_LINES < 0 or EXPOSURE_LINES > 100000:
-        raise ValueError("EXPOSURE_LINES 非法")
+    if EXPOSURE_US < 0 or EXPOSURE_US > 100000:
+        raise ValueError("EXPOSURE_US 非法")
     if GAIN_MILLI != 0 and (GAIN_MILLI < 1000 or GAIN_MILLI > 28546):
         raise ValueError("GAIN_MILLI 必须在 1000..28546 之间")
     if PREVIEW_FPS <= 0 or PREVIEW_FPS > 60:
@@ -101,7 +101,7 @@ class Camera:
     """dart 封装的薄包装：一帧一借一还。"""
 
     def open(self):
-        dart.open(exposure_lines=EXPOSURE_LINES, gain_milli=GAIN_MILLI,
+        dart.open(exposure_us=EXPOSURE_US, gain_milli=GAIN_MILLI,
                   acquire_timeout_ms=ACQUIRE_TIMEOUT_MS)
         dart.start()
 
@@ -112,7 +112,7 @@ class Camera:
             dart.close()
 
     def readback(self):
-        return dart.exposure_lines(), dart.gain_milli()
+        return dart.exposure_us(), dart.gain_milli()
 
     def frame(self):
         width, height, stride, buffer = dart.acquire(timeout_ms=FRAME_TIMEOUT_MS)
@@ -192,7 +192,7 @@ class ColorSampler:
         if self.touch is not None:
             print("[COLOR] 在预览里点击两个对角；再点一对即可重新采样")
         print("[COLOR] 采样 %d 帧，曝光行数=%d，增益 milli=%d" %
-              (COLOR_SAMPLE_FRAMES, EXPOSURE_LINES, GAIN_MILLI))
+              (COLOR_SAMPLE_FRAMES, EXPOSURE_US, GAIN_MILLI))
 
     def select(self, roi):
         self.roi = tuple(roi)
@@ -270,7 +270,7 @@ class ColorSampler:
         for i, (minimum, maximum) in enumerate(((0, 100), (-128, 127), (-128, 127))):
             threshold.extend((max(minimum, self.low[i] - COLOR_THRESHOLD_MARGIN[i]),
                               min(maximum, self.high[i] + COLOR_THRESHOLD_MARGIN[i])))
-        lines_readback, gain_readback = dart.exposure_lines(), dart.gain_milli()
+        us_readback, gain_readback = dart.exposure_us(), dart.gain_milli()
         self.result = {
             "version": 2, "kind": "roi_color_feature", "sensor": "SC132GS",
             "sensor_mode": "native", "frame_size": (GEOMETRY.visible_width, GEOMETRY.height),
@@ -282,9 +282,9 @@ class ColorSampler:
             "sample_pixels": self.samples * self.roi[2] * self.roi[3],
             "first_frame": self.first_frame, "last_frame": frame_index,
             "elapsed_ms": time.ticks_diff(time.ticks_ms(), self.started),
-            "requested_exposure_lines": EXPOSURE_LINES,
+            "requested_exposure_us": EXPOSURE_US,
             "requested_gain_milli": GAIN_MILLI,
-            "exposure_lines_readback": lines_readback,
+            "exposure_us_readback": us_readback,
             "gain_milli_readback": gain_readback,
             "lab_mean": mean, "lab_stdev": stdev,
             "percentiles": COLOR_PERCENTILES,
@@ -472,9 +472,9 @@ def run():
     report_frames = 0
     try:
         camera.open()
-        lines_readback, gain_readback = camera.readback()
-        print("[INFO] camera open: 曝光行数=%d 增益milli=%d（请求 %d / %d）" %
-              (lines_readback, gain_readback, EXPOSURE_LINES, GAIN_MILLI))
+        us_readback, gain_readback = camera.readback()
+        print("[INFO] camera open: 曝光us=%d 增益milli=%d（请求 %d / %d）" %
+              (us_readback, gain_readback, EXPOSURE_US, GAIN_MILLI))
         frame, release = camera.frame()
         try:
             print("[PASS] first frame: 可见 %dx%d，画布 %d，stride=%d，RGB565" %
