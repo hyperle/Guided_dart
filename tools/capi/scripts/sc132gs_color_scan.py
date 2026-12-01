@@ -1,16 +1,18 @@
-"""SC132GS 颜色扫描（工具侧 C 封装版）；在 CanMV IDE 中运行。
+"""SC132GS 颜色扫描；在 CanMV IDE 中运行。
 
-与旧版的差别只有一处驱动来源：相机不再经过 CanMV 的 `sensor` 模块，而是调用
-`dart`（tools/capi 提供的 C 封装），因此相机几何/格式与 `dart_app` 完全一致：
-RGB565、1080×1280、行跨度 2176 字节（16 像素对齐）。
+相机后端按固件实际提供的能力自动选择（见 `Camera`），扫描逻辑与输出格式不变：
 
-两个必须知道的事实：
+- **dart**：tools/capi 的 C 封装（`libdart_capi.a` + `src/mpy_module.c`）。它与
+  `dart_app` 同一套相机代码，取帧零拷贝：RGB565、1080×1280、行跨度 2176 字节
+  （16 像素对齐）。**该模块必须先编进固件**，否则 `import dart` 失败。
+- **sensor**：固件自带的 CanMV `media.sensor`（配合冻结的 `dart_board` 取模式）。
+  `snapshot()` 返回 `image.Image`，行距已压紧，没有行尾填充。
 
-1. **曝光单位是行数，不是微秒。** 业务层的曝光接口一直以行为单位
-   曝光使用**微秒**（物理量；驱动内部按行量化，本传感器 1 行 = 6.1728 µs），
-   所以 `FIXED_EXPOSURE_US` 与 `EXPOSURE_*_US` 都是微秒。增益用 milli（1000 = 1.0x）。
-2. **Image 没有 stride 字段。** 所以按 `stride // 2`（1088）构造图像，右侧
-   8 列是 ISP 的行尾填充；统计一律在 ROI 内进行，ROI 不得越过可见宽度 1080。
+两条后端的对外语义一致：
+
+1. **曝光单位是微秒**（驱动内部按行量化，本传感器 1 行 ≈ 6.1728 µs），增益用
+   milli（1000 = 1.0x）。`FIXED_EXPOSURE_US` 与 `EXPOSURE_*_US` 都是微秒。
+2. **统计只在 ROI 内进行**，ROI 不得越过可见宽度；sensor 后端的可见宽度就是画布宽度。
 
 检测不参与本脚本；本脚本只做曝光/增益扫描与颜色统计。
 """
@@ -20,14 +22,18 @@ import math
 import os
 import time
 
-import dart
 import image
 from media.display import Display
 
 # ---------------- 运行前修改这一段 ----------------
 
+CAMERA_BACKEND = "auto"               # "auto"（有 dart 就用）/ "dart" / "sensor"
+SENSOR_WIDTH = 1080                   # 仅 sensor 后端：传感器模式内的输出尺寸
+SENSOR_HEIGHT = 1280
+
 PREVIEW_ENABLED = True
 PREVIEW_FPS = 15
+PREVIEW_TO_IDE = True            # 经 USB 送 IDE（=VO writeback + JPEG 编码）；纯 HDMI/串口调试可关
 PREVIEW_EVERY = 4                     # 每 N 帧推一次预览，避免 VO 拷贝拖慢采集
 
 COLOR_ROI = None                      # (x, y, w, h)，以可见区域为准；None 取中央四分之一
@@ -67,6 +73,11 @@ CSV_FIELDS = (
     "rgb_r_fraction", "rgb_g_fraction", "rgb_b_fraction",
     "any_clip_fraction", "dark_fraction", "rgb_sample_pixels",
 )
+
+
+def align16(value):
+    """VO 层要求 16 像素对齐的行距；1080 宽显示时按 1088 摆画布。"""
+    return (value + 15) & ~15
 
 
 # ---------------- 配置校验 ----------------
@@ -128,56 +139,204 @@ def sweep_points():
 # ---------------- 相机与帧 ----------------
 
 
+def load_backend():
+    """按固件实际提供的能力选后端，返回 ("dart", 模块) 或 ("sensor", (dart_board, Sensor))。"""
+    if CAMERA_BACKEND not in ("auto", "dart", "sensor"):
+        raise ValueError("CAMERA_BACKEND 只能是 auto / dart / sensor")
+    if CAMERA_BACKEND in ("auto", "dart"):
+        try:
+            import dart
+
+            return "dart", dart
+        except ImportError:
+            if CAMERA_BACKEND == "dart":
+                raise
+            print("[CAM] 固件没有 dart 模块（需把 tools/capi/src/mpy_module.c 编进固件）；"
+                  "改用 CanMV Sensor")
+    from media.sensor import Sensor
+    import dart_board
+
+    if dart_board.CAMERA_MODE is None:
+        raise RuntimeError("固件没有编译 SC132GS 驱动；dart_board.CAMERA_MODE 为空")
+    return "sensor", (dart_board, Sensor)
+
+
+def release_noop():
+    """sensor 后端的"归还"：snapshot 下一次调用自会释放上一帧，这里只是占位。"""
+
+
 class Camera:
-    """把 dart 的 C 封装包成"取一帧 + 归还"的上下文。"""
+    """一帧一借一还，两套后端对外一致：dart（零拷贝 C 封装）与 sensor（CanMV）。"""
 
     def __init__(self):
+        self.backend, self.module = load_backend()
+        if self.backend == "sensor":
+            self.board, self.Sensor = self.module
+            self.sensor = None
+        else:
+            self.board = self.Sensor = self.sensor = None
         self.width = 0
         self.height = 0
         self.stride = 0
+        self.exposure_us = 0
+        self.gain_milli = 0
+
+    def describe(self):
+        return self.backend
 
     def open(self, exposure_us, gain_milli):
-        dart.open(exposure_us=exposure_us, gain_milli=gain_milli,
-                  acquire_timeout_ms=ACQUIRE_TIMEOUT_MS)
-        dart.start()
+        """配置相机并确定几何。sensor 后端**不**启动采集，留给 start()。"""
+        self.exposure_us = exposure_us or 0
+        self.gain_milli = gain_milli or 0
+        if self.backend == "dart":
+            self.module.open(exposure_us=exposure_us, gain_milli=gain_milli,
+                             acquire_timeout_ms=ACQUIRE_TIMEOUT_MS)
+            self.module.start()
+            # 借一帧拿到几何后立刻归还；dart 没有配置期几何可读。
+            width, height, stride, _ = self.module.acquire(timeout_ms=FRAME_TIMEOUT_MS)
+            try:
+                self.width, self.height, self.stride = width, height, stride
+            finally:
+                self.module.release()
+            return
+        # sensor 后端：chn0 = RGB565 采集/统计；chn2 = YUV420SP 预览通道（ISP 直接喂 VO）。
+        sensor = self.board.camera_sensor()
+        try:
+            sensor.reset()
+            sensor.set_framesize(width=SENSOR_WIDTH, height=SENSOR_HEIGHT)
+            sensor.set_pixformat(self.Sensor.RGB565)
+            sensor.set_framesize(width=SENSOR_WIDTH, height=SENSOR_HEIGHT, chn=2)
+            sensor.set_pixformat(self.Sensor.YUV420SP, chn=2)
+            sensor.auto_exposure(False)
+        except BaseException:
+            try:
+                sensor.stop(is_del=True)
+            except Exception:
+                pass
+            raise
+        self.sensor = sensor
+        # VO 层按 16 像素对齐的行距读，1080 要按 1088 摆画布。
+        self.width, self.height = SENSOR_WIDTH, SENSOR_HEIGHT
+        self.stride = align16(SENSOR_WIDTH) * 2
+
+    def start(self):
+        """启动采集后再下发曝光/增益。
+
+        必须等 Display 初始化并绑定完预览层再调这里：先 init Display 再 run sensor
+        是这块板验证过的顺序，反过来会把 VO/VB 搞崩。
+        """
+        if self.backend == "dart":
+            return
+        self.sensor.run()
+        self.set_point(self.exposure_us, self.gain_milli)
+
+    def bind_info(self):
+        """sensor 后端的预览绑定信息；dart 后端没有硬件预览通道，返回 None。
+
+        VO 按层宽度推导读取行距，而 VICAP 只按可见宽度写、实际行距是 16 像素对齐的
+        1088，因此这里必须把 rect 宽度改成对齐后的 pitch。
+        """
+        if self.backend != "sensor":
+            return None
+        info = self.sensor.bind_info(chn=2)
+        info["rect"] = (0, 0, align16(SENSOR_WIDTH), SENSOR_HEIGHT)
+        return info
 
     def close(self):
-        try:
-            dart.stop()
-        finally:
-            dart.close()
+        if self.backend == "dart":
+            try:
+                self.module.stop()
+            finally:
+                self.module.close()
+            return
+        if self.sensor is not None:
+            try:
+                self.sensor.stop()
+            finally:
+                self.sensor = None
 
     def set_point(self, exposure_us, gain_milli):
-        dart.set_exposure(exposure_us, gain_milli)
+        """曝光/增益立刻下发；0 表示保留驱动当前值。sensor 后端不排队。"""
+        self.exposure_us = exposure_us or 0
+        self.gain_milli = gain_milli or 0
+        if self.backend == "dart":
+            if exposure_us:
+                self.module.set_exposure(exposure_us, gain_milli)
+            return
+        if gain_milli:
+            self.sensor.again(gain_milli / 1000.0)
+        if exposure_us:
+            if not self.sensor.exposure(exposure_us):
+                raise RuntimeError("sensor 设置曝光 %d us 失败" % exposure_us)
 
     def readback(self):
-        return dart.exposure_us(), dart.gain_milli()
+        if self.backend == "dart":
+            return self.module.exposure_us(), self.module.gain_milli()
+        exposure = self.sensor.exposure()
+        gain = self.sensor.again()
+        values = getattr(gain, "gain", None)
+        milli = int(round(float(values[0]) * 1000.0)) if values else 0
+        return (0 if exposure is None else int(round(exposure))), milli
 
     def frame(self):
         """取一帧，返回 (image, 归还函数)。归还函数必须调用。"""
-        width, height, stride, buffer = dart.acquire(timeout_ms=FRAME_TIMEOUT_MS)
-        self.width, self.height, self.stride = width, height, stride
-        # Image 没有 stride 字段：按 stride//2 构造，右侧为 ISP 行尾填充。
-        img = image.Image(stride // 2, height, image.RGB565,
-                          alloc=image.ALLOC_REF, data=buffer)
-        return img, dart.release
+        if self.backend == "dart":
+            width, height, stride, buffer = self.module.acquire(timeout_ms=FRAME_TIMEOUT_MS)
+            self.width, self.height, self.stride = width, height, stride
+            # Image 没有 stride 字段：按 stride//2 构造，右侧为 ISP 行尾填充。
+            img = image.Image(stride // 2, height, image.RGB565,
+                              alloc=image.ALLOC_REF, data=buffer)
+            return img, self.module.release
+        img = self.sensor.snapshot(timeout=FRAME_TIMEOUT_MS, auto_reboot=False)
+        width, height = img.width(), img.height()
+        # 采集帧是 1080 宽、行距压紧（stride = width*2）；VO 层要求 16 像素对齐，
+        # 1080 直接送显会错行，所以画布按 1088 记，右侧 8 列由预览遮黑。
+        self.width, self.height = width, height
+        self.stride = align16(width) * 2
+        return img, release_noop
 
 
 # ---------------- 预览 ----------------
 
 
 class Preview:
-    def __init__(self, visible_width, stride, height):
+    """视频由硬件送显，Python 只画透明 OSD。
+
+    sensor 后端把 ISP 第二路（chn2, YUV420SP）bind 到 VO 的 VIDEO1：零拷贝、不占 CPU。
+    VICAP 只按可见宽度 1080 写数据、行距实际是 1088，所以 rect 宽度要报对齐的 1088。
+    dart 后端没有可绑定的 ISP 通道，退回 show_image 拷贝。
+    """
+
+    def __init__(self, visible_width, stride, height, camera=None):
         self.display = Display
         self.visible_width = visible_width
         self.height = height
         self.canvas_width = stride // 2
         self.overlay = None
+        self.canvas = None
+        self.bound = False
         self.enabled = PREVIEW_ENABLED
         if self.enabled:
             Display.init(Display.VIRT, width=self.canvas_width, height=height,
-                         fps=PREVIEW_FPS, to_ide=True)
+                         fps=PREVIEW_FPS, to_ide=PREVIEW_TO_IDE)
             self.overlay = image.Image(self.canvas_width, height, image.ARGB8888)
+            info = camera.bind_info() if camera is not None else None
+            if info is not None:
+                try:
+                    self.display.bind_layer(**info, layer=self.display.LAYER_VIDEO1)
+                    self.bound = True
+                except Exception as error:
+                    print("[PREVIEW] 硬件绑定失败(%s)，回退到整帧拷贝（1080 宽可能错行）" % error)
+            if not self.bound and self.canvas_width != self.visible_width:
+                # 回退路径：帧先摆进对齐画布，右侧 8 列由 OSD 遮黑。
+                self.canvas = image.Image(self.canvas_width, height, image.RGB565)
+                self.canvas.clear()
+
+    def aligned(self, img):
+        if (self.canvas is None) or (img.width() == self.canvas_width):
+            return img
+        self.canvas.draw_image(img, 0, 0)
+        return self.canvas
 
     def show(self, img, text, roi, sequence):
         if not self.enabled or self.overlay is None:
@@ -193,14 +352,23 @@ class Preview:
         if roi is not None:
             self.overlay.draw_rectangle(roi[0], roi[1], roi[2], roi[3],
                                         color=(255, 255, 255, 0))
-        self.overlay.draw_string(8, 8, text, color=(255, 255, 0, 0), scale=2)
-        self.display.show_image(img)
+        self.overlay.draw_string_advanced(8, 8, 16, text, color=(255, 255, 0))
+        if not self.bound:
+            self.display.show_image(self.aligned(img))
         self.display.show_image(self.overlay, layer=self.display.LAYER_OSD0)
 
     def deinit(self):
+        # 顺序：先解绑 VO 层的 ISP 帧，再关显示；否则 VICAP 拆池时 VO 还持有帧。
+        if self.bound:
+            try:
+                self.display.unbind_layer(self.display.LAYER_VIDEO1)
+                self.display.disable_layer(self.display.LAYER_VIDEO1)
+            finally:
+                self.bound = False
         if self.enabled:
             self.display.deinit()
         self.overlay = None
+        self.canvas = None
 
 
 # ---------------- 统计 ----------------
@@ -317,20 +485,21 @@ class Report:
 def run():
     points = sweep_points()
     camera = Camera()
+    print("[CAM] backend=%s" % camera.describe())
     preview = None
     report = None
     started = time.ticks_ms()
     try:
         camera.open(points[0][1], points[0][2])
-        img, release = camera.frame()
-        try:
-            width, height, stride = camera.width, camera.height, camera.stride
-            visible = min(width, stride // 2)
-        finally:
-            release()
+        width, height, stride = camera.width, camera.height, camera.stride
+        visible = min(width, stride // 2)
         roi = validate_roi(COLOR_ROI, visible, height)
+        # Display 必须在 sensor.run() 之前初始化并绑定预览层；顺序反了会把 VO/VB 搞崩。
         if PREVIEW_ENABLED:
-            preview = Preview(visible, stride, height)
+            preview = Preview(visible, stride, height, camera)
+        camera.start()
+        img, release = camera.frame()
+        release()
         print("[SCAN] %d 个设置点，ROI=%s，可见 %dx%d，stride=%d"
               % (len(points), roi, visible, height, stride))
         report = Report({

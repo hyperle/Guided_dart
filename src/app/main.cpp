@@ -122,7 +122,7 @@ public:
         auto* log = static_cast<DetectionLog*>(context);
         char line[384];
         if (result == nullptr) {
-            std::snprintf(line, sizeof(line), "%llu,%lld,%llu,none,0,,,,,,,,,,,,,",
+            std::snprintf(line, sizeof(line), "%llu,%lld,%llu,none,0,,,,,,,,,,,,,,\n",
                           static_cast<unsigned long long>(view.sequence),
                           static_cast<long long>(view.received.count()),
                           static_cast<unsigned long long>(view.source_pts));
@@ -131,7 +131,7 @@ public:
             const auto& scan = result->scan;
             std::snprintf(
                 line, sizeof(line),
-                "%llu,%lld,%llu,%s,%d,%.1f,%.1f,%u,%.2f,%.3f,%d,%u,%u,%d,%d,%u,%u,%u,%u",
+                "%llu,%lld,%llu,%s,%d,%.1f,%.1f,%u,%.2f,%.3f,%d,%u,%u,%d,%d,%u,%u,%u,%u\n",
                 static_cast<unsigned long long>(result->source.frame_id),
                 static_cast<long long>(result->source.received.count()),
                 static_cast<unsigned long long>(result->source.source_pts),
@@ -291,6 +291,11 @@ int main() {
     DetectionLog detection_log;
     const bool csv_open =
         config::kDetectionCsv[0] != '\0' && detection_log.open(config::kDetectionCsv, &writes);
+    /* 舵机观测行按控制拍抽样，落在独立文件里；PWM 关闭或打开失败只是没有观测数据。 */
+    logging::CsvWriter servo_csv;
+    const bool servo_csv_open =
+        config::kEnablePwm && config::kServoCsv[0] != '\0'
+        && servo_csv.open(config::kServoCsv, component::kServoSampleHeader, &writes);
 
     // 2. 识别：帧的必经环节，处理完把帧交给 router。
     if (config::kEnableVision) {
@@ -386,11 +391,24 @@ int main() {
             auto servo_config = component::ServoConfig{};
             servo_config.aim = {static_cast<float>(camera::kFrameInfo.width) / 2.0F,
                                 static_cast<float>(camera::kFrameInfo.height) / 2.0F};
+            /* 采样是诊断旁路：CSV 没开就交空指针，控制线程不做任何采样工作。 */
             servo = component::create_servo(
-                servo_config, imu, target, *pwm_device, servo_status, errors);
+                servo_config, servo_csv_open ? &servo_csv : nullptr, imu, target, *pwm_device,
+                servo_status, errors);
             if (!servo)
                 log.line(logging::Tag::kServo,
                          "level=ERROR module=servo op=create result=failed action=disabled\n");
+            /* CSV 的 d*_us 列以这几组零位为基准，落一行日志让旧数据可解释。 */
+            else
+                log.line(logging::Tag::kServo,
+                         "level=INFO module=servo op=zeros ch1_us=%.1f ch2_us=%.1f ch3_us=%.1f "
+                         "ch4_us=%.1f max_delta_us=%.1f csv=%s\n",
+                         static_cast<double>(servo_config.channels[0].initial_pulse_us),
+                         static_cast<double>(servo_config.channels[1].initial_pulse_us),
+                         static_cast<double>(servo_config.channels[2].initial_pulse_us),
+                         static_cast<double>(servo_config.channels[3].initial_pulse_us),
+                         static_cast<double>(servo_config.max_delta_us),
+                         servo_csv_open ? config::kServoCsv : "off");
         }
     }
 
@@ -460,6 +478,15 @@ int main() {
     log_status(log, *frames, router, detector_status, servo_status, recorder_status,
                imu.stats());
     detection_log.close();
+    if (servo_csv_open) {
+        servo_csv.close();
+        /* 关掉后行已全部交付：dropped 把"队列满/锁竞争"和"write-rtos off 期间
+         * 的暂停写"都算进去，io_errors 只算真正写盘失败的次数。 */
+        log.line(logging::Tag::kServo,
+                 "level=INFO module=servo op=csv_close path=%s dropped=%llu io_errors=%llu\n",
+                 config::kServoCsv, static_cast<unsigned long long>(servo_csv.dropped()),
+                 static_cast<unsigned long long>(servo_csv.io_errors()));
+    }
     log.line(logging::Tag::kApp, "level=INFO module=app op=stop reason=%s\n", control.reason());
     writes.stop();
     platform::notify_launcher_exit();

@@ -38,7 +38,7 @@ tools 为依赖来源。
 |---|---|
 | **两个 Wi-Fi 工具** | 板端上传侧 + 主机接收/转码侧；主机侧沿用 `wifi_receiver` 这个名字 |
 | **video_tuner** | 原 `video_player` 改名沿用（不重写，能用即可）；要能直接打开**主机上的一个文件夹**，浏览其中混合存放的各类图片与视频（`h264` / `jpeg` / `mjpeg` / `png` 等） |
-| **Python 用的 C 封装** | 在 `tools/capi/` 下用 `extern "C"` 包住 `include/` 与 `src/` 中的**同一套逻辑**（不复制实现）；首轮适配 `sc132gs_color_scan.py` 与 `sc132gs_test.py` |
+| **Python 用的 C 封装** | 在 `tools/capi/` 下用 `extern "C"` 包住 `include/` 与 `src/` 中的**同一套逻辑**（不复制实现）；首轮适配 `sc132gs_color_scan.py` 与 `sc132gs_test.py`，之后追加 `sc132gs_wb_calibrate.py` / `sc132gs_wb_apply.py`（黑白电平标定与写入）与 `sc132gs_bls_apply.py`（按实测黑电平修场景的 `Bls`） |
 
 "同一套逻辑"是硬要求：两个固件（RT-Smart 的 `dart_app` 与解释器侧脚本）共用
 `include/` 的实现，差别只允许出现在**驱动范式**（push vs pull）与**入口/构建方式**，

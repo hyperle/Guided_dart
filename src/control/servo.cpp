@@ -2,9 +2,14 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
 #include <new>
 
+#include "logging/csv_writer.hpp"
 #include "src/control/predictor.hpp"
 
 namespace dart::component {
@@ -13,11 +18,13 @@ using dart::control::Pose;
 using dart::control::PoseControl;
 using dart::control::Preditor;
 
+/* 观测采样步长：每 N 个控制拍落一行（控制拍 333 Hz，N=11 即约 30 行/秒）。
+ * 采样点在控制拍上，四路输出同一拍算完，不存在跨线程读快照的撕裂。 */
 bool ServoConfig::valid() const noexcept {
     if (!std::isfinite(max_delta_us) || max_delta_us < 0.0F || target_timeout.count() <= 0
         || !std::isfinite(aim.x) || !std::isfinite(aim.y) || aim.x < 0.0F || aim.y < 0.0F)
         return false;
-    for (const auto& channel : channels) {
+    return std::ranges::all_of(channels, [this](const auto& channel) {
         const double initial = channel.initial_pulse_us;
         const double limit = max_delta_us;
         if (!std::isfinite(initial) || !std::isfinite(channel.horizontal_us_per_pixel)
@@ -25,8 +32,8 @@ bool ServoConfig::valid() const noexcept {
             || (initial - limit) * 1000.0 < 1.0
             || (initial + limit) * 1000.0 > pwm::kPeriodNs)
             return false;
-    }
-    return true;
+        return true;
+    });
 }
 
 class ServoHelper final {
@@ -50,10 +57,11 @@ private:
 
 class DutyMapping final : public wire::Component {
 public:
-    DutyMapping(const ServoConfig& config, wire::PoseSource& pose, wire::TargetSource& target,
-                pwm::IPwm& pwm_device, ServoStatus& status, wire::ErrorHandler& errors) noexcept
-        : wire::Component("servo", 333.0, errors), config_(config), pose_(pose), target_(target),
-          pwm_(pwm_device), status_(status),
+    DutyMapping(const ServoConfig& config, logging::CsvWriter* samples, wire::PoseSource& pose,
+                wire::TargetSource& target, pwm::IPwm& pwm_device, ServoStatus& status,
+                wire::ErrorHandler& errors) noexcept
+        : wire::Component("servo", 333.0, errors), config_(config), samples_(samples),
+          pose_(pose), target_(target), pwm_(pwm_device), status_(status),
           servos_{ServoHelper{config.channels[0]}, ServoHelper{config.channels[1]},
                   ServoHelper{config.channels[2]}, ServoHelper{config.channels[3]}} {}
 
@@ -82,7 +90,8 @@ private:
         const auto target_snapshot = target_.read();
         wire::Point target = target_snapshot.point;
         const auto age = std::chrono::steady_clock::now() - target_snapshot.published_at;
-        if (age >= config_.target_timeout) {
+        const bool target_fresh = age < config_.target_timeout;
+        if (!target_fresh) {
             target = {-1.0F, -1.0F};
             ++status_.stale_targets;
         }
@@ -117,7 +126,29 @@ private:
                 status_.pulse_us[i] = output_[i];
             ++status_.writes;
         }
+
+        /* 观测采样：每 N 拍把四路增量按行交给有界 CSV，写盘在它自己的线程里。 */
+        ++steps_;
+        if (samples_ != nullptr && steps_ % 11 == 0)
+            write_sample(pose_snapshot.valid, target_fresh);
         return true;
+    }
+
+    void write_sample(bool pose_valid, bool target_valid) noexcept {
+        const auto now_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch())
+                                .count();
+        char line[192];
+        const int size = std::snprintf(
+            line, sizeof(line), "%lld,%llu,%d,%d,%.1f,%.1f,%.1f,%.1f\n",
+            static_cast<long long>(now_us), static_cast<unsigned long long>(steps_),
+            pose_valid ? 1 : 0, target_valid ? 1 : 0,
+            static_cast<double>(output_[0] - config_.channels[0].initial_pulse_us),
+            static_cast<double>(output_[1] - config_.channels[1].initial_pulse_us),
+            static_cast<double>(output_[2] - config_.channels[2].initial_pulse_us),
+            static_cast<double>(output_[3] - config_.channels[3].initial_pulse_us));
+        if (size > 0 && static_cast<std::size_t>(size) < sizeof(line))
+            samples_->row("%s", line);
     }
 
     void on_shutdown() noexcept override {
@@ -135,6 +166,7 @@ private:
     }
 
     ServoConfig config_;
+    logging::CsvWriter* samples_ = nullptr;
     wire::PoseSource& pose_;
     wire::TargetSource& target_;
     pwm::IPwm& pwm_;
@@ -144,14 +176,17 @@ private:
     Pose pose_state_;
     PoseControl controller_;
     pwm::Pulses output_{}, applied_{};
+    std::uint64_t steps_ = 0;
 };
 
 std::unique_ptr<wire::Component> create_servo(
-    const ServoConfig& config, wire::PoseSource& pose, wire::TargetSource& target,
-    pwm::IPwm& pwm_device, ServoStatus& status, wire::ErrorHandler& errors) noexcept {
+    const ServoConfig& config, logging::CsvWriter* samples, wire::PoseSource& pose,
+    wire::TargetSource& target, pwm::IPwm& pwm_device, ServoStatus& status,
+    wire::ErrorHandler& errors) noexcept {
     if (!config.valid())
         return {};
-    auto* component = new (std::nothrow) DutyMapping(config, pose, target, pwm_device, status, errors);
+    auto* component = new (std::nothrow)
+        DutyMapping(config, samples, pose, target, pwm_device, status, errors);
     if (component == nullptr)
         return {};
     return std::unique_ptr<wire::Component>{component};

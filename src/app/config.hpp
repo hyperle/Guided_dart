@@ -26,6 +26,7 @@ inline constexpr bool kEnableAutoRecord = false;
 inline constexpr const char* kLogPath = "/data/app/logs/dart_app.log";
 inline constexpr bool kLogConsole = false;
 inline constexpr const char* kDetectionCsv = "/data/app/records/detection.csv";
+inline constexpr const char* kServoCsv = "/data/app/records/servo.csv";
 inline constexpr const char* kRecordRoot = "/data/app/records";
 inline constexpr const char* kImuLogPath = "/data/app/logs/imu.log";
 inline constexpr const char* kWifiConfig = "/data/app/wifi.conf";

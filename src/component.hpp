@@ -16,6 +16,10 @@
 #include "wire/blackboard.hpp"
 #include "wire/component.hpp"
 
+namespace dart::logging {
+class CsvWriter;
+} // namespace dart::logging
+
 // Entry-facing component surface. Factories are declared here once instead of
 // giving every component its own header; the component classes stay private to
 // their translation units.
@@ -83,9 +87,15 @@ RecorderInstance create_recorder(
     const recorder::Config& config, recorder::RecorderStatus& status,
     platform::WriteControl* writes, wire::ErrorHandler& errors) noexcept;
 
+/* 舵机观测 CSV 的表头；行格式写在 control/servo.cpp，两侧同属一份 schema。
+ * 增量以各通道自己的零位（`ServoConfig::Channel::initial_pulse_us`）为基准。 */
+inline constexpr const char* kServoSampleHeader =
+    "now_us,step,pose_valid,target_valid,d1_us,d2_us,d3_us,d4_us\n";
+
 std::unique_ptr<wire::Component> create_servo(
-    const ServoConfig& config, wire::PoseSource& pose, wire::TargetSource& target,
-    pwm::IPwm& pwm_device, ServoStatus& status, wire::ErrorHandler& errors) noexcept;
+    const ServoConfig& config, logging::CsvWriter* samples, wire::PoseSource& pose,
+    wire::TargetSource& target, pwm::IPwm& pwm_device, ServoStatus& status,
+    wire::ErrorHandler& errors) noexcept;
 
 StreamingInstance create_streaming(
     const char* config_path, const char* pause_path, std::uint32_t width,
