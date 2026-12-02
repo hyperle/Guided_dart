@@ -1,8 +1,8 @@
 # ===========================================================================
-# include/ —— L3/L2 接口和实现库目标的唯一构建文件
+# include/ —— 当前 L3/L2 接口和实现库目标
 #
-# 约定：模块目录（camera/、spi/、imu/ …）只放源码和 README，不再各自持有
-# CMakeLists.txt；所有库目标在这里集中声明，新增模块在下面追加一节即可。
+# 当前 camera/、spi/、imu/ 等下层库目标集中在本文件声明。
+# 各目录是否需要说明文档，按实际使用需要决定。
 # 本文件里的路径一律以 include/ 为基准，通过下面的模块目录变量拼接。
 #
 # 节的先后顺序有意义：spi/ 声明 DART_IMU_K230 并提供 dart_iim42652，imu/ 的
@@ -16,58 +16,34 @@ set(_spi_dir "${_dart_src}/spi")
 set(_imu_dir "${_dart_src}/imu")
 
 # ---------------------------------------------------------------------------
-# camera —— C 数据面（C ABI 状态机）+ K230 数据面 + C++ 适配器（ICamera）
+# inference —— 模型输入预处理契约
+#
+# 只有接口，header-only：实现走 nncase 的 AI2D（帧 → 张量、resize/crop/pad/
+# 归一化），等模型接入时再落，且不在 dart_camera_* 的依赖里——相机不该知道
+# 模型想要什么形状。
 # ---------------------------------------------------------------------------
-option(DART_CAMERA_K230 "Build the K230 camera data plane and C++ adapter" OFF)
+add_library(dart_inference_types INTERFACE)
+target_include_directories(dart_inference_types INTERFACE
+    "${PROJECT_SOURCE_DIR}" "${_dart_src}" "${_dart_include}")
+target_compile_features(dart_inference_types INTERFACE cxx_std_23)
+target_link_libraries(dart_inference_types INTERFACE dart_camera_types)
 
-# Pure frame data is a compiled named module with no device/SDK dependency.
-dart_add_modules(dart_camera_types "${_camera_dir}/frame_view.cpp")
+# ---------------------------------------------------------------------------
+# camera —— 只读帧契约 + K230 硬件层 + 交付池
+#
+# 硬件层全部是 C++ 类：Vicap / NonAi2d / SensorSc132gs 各自独占一个硬件块，
+# 由 FrameOwner 串成一条采集线程。没有 C ABI、没有 ABI 版本握手、没有运行期
+# 传感器探测：几何、格式与型号都在编译期固定。
+# ---------------------------------------------------------------------------
+option(DART_CAMERA_K230 "Build the K230 camera hardware layer" OFF)
 
-# Every enabled C backend contains real sources; a missing file fails configure.
-function(_dart_camera_add_library target)
-    set(_sources)
-    foreach(_source IN LISTS ARGN)
-        list(APPEND _sources "${_camera_dir}/${_source}")
-    endforeach()
-    add_library(${target} STATIC ${_sources})
-    target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
-    target_include_directories(${target} PUBLIC "${_dart_include}" "${_dart_src}")
-endfunction()
-
-_dart_camera_add_library(dart_camera_core c_api/config.c c_api/lease.c c_api/raw10.c)
-target_compile_features(dart_camera_core PUBLIC c_std_11)
-
-# Editor support: clangd can only use sources that have a compile command, and a
-# source without one gets a flag-less fallback command in which every vendor
-# header looks missing. The K230 data plane is only compiled by the cross
-# preset, so when it is off the SDK include paths would never reach
-# compile_commands.json. This target exists purely to emit those commands: it is
-# EXCLUDE_FROM_ALL (never built, never linked, no artifact) and carries exactly
-# the same include set as dart_camera_k230. The SDK paths are resolved by
-# k230_rtos_app, so nothing is hardcoded here.
-option(DART_CAMERA_CLANGD_COMMANDS
-    "Emit compile commands for SDK-dependent sources so editors can parse them" ON)
-if(DART_CAMERA_CLANGD_COMMANDS AND NOT DART_CAMERA_K230)
-    add_library(dart_camera_k230_compile_commands OBJECT EXCLUDE_FROM_ALL
-        "${_camera_dir}/k230/lifecycle.c"
-        "${_camera_dir}/k230/media.c"
-        "${_camera_dir}/k230/frame.c"
-        "${_camera_dir}/k230/mcm.c"
-        "${_camera_dir}/k230/exposure.c")
-    target_link_libraries(dart_camera_k230_compile_commands PRIVATE k230_rtos_app)
-    target_compile_features(dart_camera_k230_compile_commands PRIVATE c_std_11)
-    target_compile_options(dart_camera_k230_compile_commands PRIVATE -Wall -Wextra -Wpedantic)
-    target_include_directories(dart_camera_k230_compile_commands PRIVATE
-        "${_dart_include}"
-        "${_dart_src}")
-    # A header has no compile command of its own, so clangd borrows one from a
-    # neighbouring file. Marking k230/internal.h as a compilable source gives it
-    # the SDK include paths deterministically, instead of depending on which
-    # neighbour clangd happens to pick.
-    set_source_files_properties("${_camera_dir}/k230/internal.h" PROPERTIES LANGUAGE C)
-    target_sources(dart_camera_k230_compile_commands PRIVATE
-        "${_camera_dir}/k230/internal.h")
-endif()
+# 只读帧视图与交付契约：header-only、不含 SDK、不含厂商头。
+# 检测、录像、推流只依赖它拿帧，不链接硬件层。
+add_library(dart_camera_types INTERFACE)
+# status.h 是全仓共享的 C 状态词汇，随契约一起传播给消费者。
+target_include_directories(dart_camera_types INTERFACE
+    "${PROJECT_SOURCE_DIR}" "${_dart_src}" "${_dart_include}")
+target_compile_features(dart_camera_types INTERFACE cxx_std_23)
 
 if(DART_CAMERA_K230)
     if(NOT CMAKE_CROSSCOMPILING OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "riscv")
@@ -80,30 +56,14 @@ if(DART_CAMERA_K230)
             message(FATAL_ERROR "Missing K230 MPP library: lib${_library}.a")
         endif()
     endforeach()
-    # The backend owns the audited private ABI. The standalone probe reads the
-    # same manifest; changing either SDK library must re-run this check.
-    set(_mcm_abi_path "${_camera_dir}/k230/mcm_abi.json")
-    file(READ "${_mcm_abi_path}" _mcm_abi)
-    string(JSON _checked_vicap_user GET "${_mcm_abi}" "userapps/lib/libvicap.a")
-    string(JSON _checked_vicap_kernel GET "${_mcm_abi}" "kernel/lib/libvicap.a")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-        "${_mcm_abi_path}"
-        "${K230_MPP_LIB_DIR}/libvicap.a"
-        "${K230_SDK_ROOT}/src/rtsmart/mpp/kernel/lib/libvicap.a")
-    file(SHA256 "${K230_MPP_LIB_DIR}/libvicap.a" _vicap_user_hash)
-    file(SHA256 "${K230_SDK_ROOT}/src/rtsmart/mpp/kernel/lib/libvicap.a" _vicap_kernel_hash)
-    if(NOT _vicap_user_hash STREQUAL _checked_vicap_user
-       OR NOT _vicap_kernel_hash STREQUAL _checked_vicap_kernel)
-        message(FATAL_ERROR "VICAP libraries changed; review the RAW10 MCM ioctl ABI before updating ${_mcm_abi_path}")
-    endif()
     if(NOT EXISTS "${K230_LINK_SCRIPT}")
         message(FATAL_ERROR "Missing RT-Smart linker script: ${K230_LINK_SCRIPT}")
     endif()
-    _dart_camera_add_library(dart_camera_k230
-        k230/lifecycle.c k230/media.c k230/frame.c k230/exposure.c k230/mcm.c)
-    target_link_options(dart_camera_k230 INTERFACE -Wl,--wrap=ioctl)
-    target_link_libraries(dart_camera_k230 PUBLIC dart_camera_core)
-    target_link_libraries(dart_camera_k230 PRIVATE k230_rtos_app
+
+    # 硬件层只有头文件（三个类各自独占一个硬件块，实现在类里内联）。
+    # SDK 编译配置与 MPP 归档随它传播给唯一的消费者 dart_frame_owner。
+    add_library(dart_camera_k230 INTERFACE)
+    target_link_libraries(dart_camera_k230 INTERFACE dart_camera_types k230_rtos_app
         -Wl,--start-group
         "${K230_MPP_LIB_DIR}/libvicap.a"
         "${K230_MPP_LIB_DIR}/libvb.a"
@@ -111,17 +71,16 @@ if(DART_CAMERA_K230)
         "${K230_MPP_LIB_DIR}/libisp.a"
         "${K230_MPP_LIB_DIR}/libsys.a"
         "${K230_MPP_LIB_DIR}/libframework.a"
+        # 本 SDK 把 NONAI_2D 的实现编进了 libvenc.a（kd_mpi_nonai_2d_*），
+        # 采集链必须带上它，否则 frame_owner 在只链相机库的目标里链接失败。
+        "${K230_MPP_LIB_DIR}/libvenc.a"
         -Wl,--end-group pthread m)
+
+    # 采集线程与交付池：进程内唯一的 VICAP / 2D 调用线程。
+    dart_add_cpp_library(dart_frame_owner "${_camera_dir}/frame_owner.cpp")
+    target_link_libraries(dart_frame_owner PUBLIC dart_camera_k230 Threads::Threads)
 endif()
 
-dart_add_modules(dart_camera_acl
-    "${_camera_dir}/error.cpp" "${_camera_dir}/frame_lease.cpp"
-    "${_camera_dir}/interface.cpp" "${_camera_dir}/k230/camera.cpp")
-target_include_directories(dart_camera_acl PUBLIC "${_dart_include}")
-target_link_libraries(dart_camera_acl PUBLIC dart_camera_types dart_camera_core)
-if(DART_CAMERA_K230)
-    target_link_libraries(dart_camera_acl PUBLIC dart_camera_k230)
-endif()
 
 # ---------------------------------------------------------------------------
 # spi —— 底层 C 封装：IIM-42652 SPI 硬件驱动
@@ -147,47 +106,18 @@ endif()
 # imu —— 设备抽象（IImu）、估计器与 K230 适配器
 #
 # 纯 C++，不含厂商头文件：
-#   sample.cpp / interface.cpp   IMU 数据类与抽象接口
+#   sample.hpp / interface.hpp   IMU 数据类与抽象接口
 #   estimator.cpp               姿态/速度估计器，纯计算、无分配
 #   k230/iim42652.cpp            C 驱动到 IImu 的适配器
 # ---------------------------------------------------------------------------
-dart_add_modules(dart_imu
-    "${_imu_dir}/math_types.cpp" "${_imu_dir}/sample.cpp"
-    "${_imu_dir}/interface.cpp" "${_imu_dir}/estimator.cpp")
+dart_add_cpp_library(dart_imu
+    "${_imu_dir}/math_types.hpp" "${_imu_dir}/sample.hpp"
+    "${_imu_dir}/interface.hpp" "${_imu_dir}/estimator.cpp")
 if(DART_IMU_K230)
-    dart_add_modules(dart_imu_k230 "${_imu_dir}/k230/iim42652.cpp")
+    dart_add_cpp_library(dart_imu_k230 "${_imu_dir}/k230/iim42652.cpp")
     target_link_libraries(dart_imu_k230 PUBLIC dart_imu dart_iim42652)
 endif()
 
-# Editor support: spi/iim42652.c is only built by the cross preset, so with
-# DART_IMU_K230 off it needs an editor-only compile command. C++ modules already
-# receive compile commands from their compiled libraries. A borrowed command lacks the SDK
-# include paths nor -std=gnu11, so drv_spi.h, drv_spi_inst_t, SPI_HAL_MODE_3 and
-# the bool literals all look undeclared in the editor while the real build is
-# clean. This target exists purely to emit those commands: it is
-# EXCLUDE_FROM_ALL (never built, never linked, no artifact) and carries the same
-# include set and flags as dart_iim42652 / dart_imu_k230. SDK paths are resolved
-# by k230_rtos_app, so nothing is hardcoded here.
-option(DART_IMU_CLANGD_COMMANDS
-    "Emit compile commands for SDK-dependent IMU sources so editors can parse them" ON)
-if(DART_IMU_CLANGD_COMMANDS AND NOT DART_IMU_K230)
-    add_library(dart_imu_k230_compile_commands OBJECT EXCLUDE_FROM_ALL
-        "${_spi_dir}/iim42652.c")
-    target_link_libraries(dart_imu_k230_compile_commands PRIVATE k230_rtos_app)
-    target_compile_features(dart_imu_k230_compile_commands PRIVATE cxx_std_23)
-    target_compile_options(dart_imu_k230_compile_commands PRIVATE
-        -Wall -Wextra -Wpedantic
-        $<$<COMPILE_LANGUAGE:C>:-std=gnu11>
-        $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions;-fno-rtti>)
-    target_include_directories(dart_imu_k230_compile_commands PRIVATE "${_dart_src}")
-    # A header has no compile command of its own, so clangd borrows one from a
-    # neighbouring file. Declaring the C driver header as a source gives it this
-    # target's include set deterministically instead of depending on which
-    # neighbour clangd happens to pick.
-    set_source_files_properties("${_spi_dir}/iim42652.h" PROPERTIES LANGUAGE C)
-    target_sources(dart_imu_k230_compile_commands PRIVATE
-        "${_spi_dir}/iim42652.h")
-endif()
 
 # ---------------------------------------------------------------------------
 # PWM: platform-neutral device interface and independent output task.
@@ -196,29 +126,39 @@ endif()
 option(DART_PWM_K230 "Build the K230 four-channel servo PWM backend" ${DART_CAMERA_K230})
 
 # Process, filesystem and logging modules do not select any device backend.
-file(GLOB_RECURSE _platform_modules CONFIGURE_DEPENDS
+file(GLOB_RECURSE _platform_sources CONFIGURE_DEPENDS
     "${_dart_src}/system/*.cpp" "${_dart_src}/logging/*.cpp" "${_dart_src}/storage/*.cpp")
-list(REMOVE_ITEM _platform_modules "${_dart_src}/system/device_services.cpp")
-dart_add_modules(dart_platform ${_platform_modules})
+dart_add_cpp_library(dart_platform ${_platform_sources})
 target_link_libraries(dart_platform PUBLIC Threads::Threads)
 
-dart_add_modules(dart_pwm "${_dart_src}/pwm/interface.cpp" "${_dart_src}/pwm/session.cpp")
-target_link_libraries(dart_pwm PUBLIC dart_platform Threads::Threads)
+# IMU service owner: one device, one sampling session, one latest-pose port.
+dart_add_cpp_library(dart_imu_logging "${_imu_dir}/session.cpp")
+target_link_libraries(dart_imu_logging PUBLIC dart_imu dart_platform Threads::Threads)
+dart_add_cpp_library(dart_imu_owner "${_imu_dir}/owner.cpp")
+target_link_libraries(dart_imu_owner PUBLIC dart_imu_logging dart_platform Threads::Threads)
+
+# 只有一个接口头和它的内联校验；没有需要独立编译单元的实现。
+add_library(dart_pwm INTERFACE)
+target_include_directories(dart_pwm INTERFACE "${PROJECT_SOURCE_DIR}" "${_dart_src}")
+target_compile_features(dart_pwm INTERFACE cxx_std_23)
 if(DART_PWM_K230)
     if(NOT CMAKE_CROSSCOMPILING OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "riscv")
         message(FATAL_ERROR "DART_PWM_K230 requires a RISC-V cross toolchain")
     endif()
-    dart_add_modules(dart_pwm_k230 "${_dart_src}/pwm/k230/output.cpp")
+    dart_add_cpp_library(dart_pwm_k230 "${_dart_src}/pwm/k230/output.cpp")
     target_link_libraries(dart_pwm_k230 PUBLIC dart_pwm PRIVATE k230_rtos_app)
 endif()
 
-# Device callback contracts depend on interfaces, keeping PWM/platform acyclic.
-dart_add_modules(dart_device_services "${_dart_src}/system/device_services.cpp")
-target_link_libraries(dart_device_services PUBLIC dart_camera_acl dart_imu dart_pwm dart_platform)
+# 板级工厂的链接聚合：只把设备抽象库凑齐，本身不再声明设备选择契约
+# （相机型号已在编译期固定，没有运行期工厂回调）。
+add_library(dart_device_services INTERFACE)
+target_include_directories(dart_device_services INTERFACE "${PROJECT_SOURCE_DIR}" "${_dart_src}")
+target_link_libraries(dart_device_services INTERFACE dart_camera_types dart_imu dart_pwm dart_platform)
 
-file(GLOB_RECURSE _recording_modules CONFIGURE_DEPENDS "${_dart_src}/recorder/*.cpp")
-dart_add_modules(dart_recording ${_recording_modules})
-add_library(dart_recorder ALIAS dart_recording)
+# Shared recording values and DBV decoding have no execution loop.
+file(GLOB_RECURSE _recording_sources CONFIGURE_DEPENDS "${_dart_src}/recorder/*.cpp")
+list(FILTER _recording_sources EXCLUDE REGEX "/k230/")
+dart_add_cpp_library(dart_recording_formats ${_recording_sources})
 if(CMAKE_CROSSCOMPILING)
     set(DART_ZLIB_INCLUDE_DIR "${K230_SDK_ROOT}/src/rtsmart/libs/3rd-party/libwebsockets/libwebsockets/win32port/zlib"
         CACHE PATH "SDK zlib headers (stable zlib 1.x ABI)")
@@ -234,11 +174,54 @@ else()
     find_package(ZLIB REQUIRED)
     add_library(dart_zlib ALIAS ZLIB::ZLIB)
 endif()
-target_link_libraries(dart_recording PUBLIC dart_camera_acl dart_platform Threads::Threads dart_zlib)
+target_link_libraries(dart_recording_formats PUBLIC dart_zlib)
+if(DART_CAMERA_K230)
+    dart_add_cpp_library(dart_video_encoder_k230
+        "${_dart_src}/recorder/k230/h264.cpp" "${_dart_src}/recorder/k230/jpeg.cpp")
+    target_link_libraries(dart_video_encoder_k230 PUBLIC dart_recording_formats
+        PRIVATE k230_rtos_app "${K230_MPP_LIB_DIR}/libvenc.a"
+        "${K230_MPP_LIB_DIR}/libvb.a" "${K230_MPP_LIB_DIR}/libsys.a")
+endif()
 
-# The composition root imports actual backends only when they are enabled.
-dart_add_modules(dart_board "${_dart_src}/board/k230.cpp")
-target_link_libraries(dart_board PUBLIC dart_device_services dart_imu_logging)
+# JPEG CPU data plane and bounded streaming workers. Device selection is injected.
+add_library(dart_streaming_data STATIC
+    "${_dart_src}/streaming/jpeg.c" "${_dart_src}/streaming/http.c")
+target_include_directories(dart_streaming_data PUBLIC "${_dart_include}" "${_dart_src}")
+target_compile_features(dart_streaming_data PUBLIC c_std_11)
+target_compile_options(dart_streaming_data PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(dart_streaming_data PUBLIC m)
+dart_add_cpp_library(dart_streaming "${_dart_src}/streaming/interface.cpp"
+    "${_dart_src}/streaming/session.cpp")
+target_link_libraries(dart_streaming PUBLIC dart_camera_types dart_streaming_data Threads::Threads)
+option(DART_WIFI_K230 "Build the SDIO Wi-Fi streaming transport" ${DART_CAMERA_K230})
+if(DART_WIFI_K230)
+    if(NOT CMAKE_CROSSCOMPILING OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "riscv")
+        message(FATAL_ERROR "DART_WIFI_K230 requires a RISC-V cross toolchain")
+    endif()
+    add_library(dart_wifi_radio STATIC "${_dart_src}/streaming/k230/radio.c")
+    target_link_libraries(dart_wifi_radio PRIVATE k230_rtos_app)
+    target_include_directories(dart_wifi_radio PRIVATE "${_dart_src}")
+    target_include_directories(dart_wifi_radio SYSTEM PRIVATE
+        "${_hal_root}/include"
+        "${K230_SDK_ROOT}/src/rtsmart/libs/rtsmart_hal/components/netmgmt")
+    target_compile_options(dart_wifi_radio PRIVATE -Wall -Wextra -Wpedantic)
+    dart_add_cpp_library(dart_streaming_k230 "${_dart_src}/streaming/k230/transport.cpp")
+    target_link_libraries(dart_streaming_k230 PUBLIC dart_streaming
+        PRIVATE dart_wifi_radio k230_rtos_app netmgmt)
+endif()
+
+# The composition root selects actual backends only when they are enabled.
+dart_add_cpp_library(dart_board "${_dart_src}/board/k230.cpp")
+target_link_libraries(dart_board PUBLIC dart_device_services dart_imu_logging dart_streaming)
+if(DART_CAMERA_K230)
+    target_link_libraries(dart_board PUBLIC dart_frame_owner)
+    target_compile_definitions(dart_board PRIVATE DART_APP_VIDEO_K230=1)
+    target_link_libraries(dart_board PUBLIC dart_video_encoder_k230)
+endif()
+if(DART_WIFI_K230)
+    target_compile_definitions(dart_board PRIVATE DART_APP_WIFI_K230=1)
+    target_link_libraries(dart_board PUBLIC dart_streaming_k230)
+endif()
 if(DART_PWM_K230)
     target_compile_definitions(dart_board PRIVATE DART_APP_PWM_K230=1)
     target_link_libraries(dart_board PUBLIC dart_pwm_k230)
@@ -246,4 +229,72 @@ endif()
 if(DART_IMU_K230)
     target_compile_definitions(dart_board PRIVATE DART_APP_IMU_K230=1)
     target_link_libraries(dart_board PUBLIC dart_imu_k230)
+endif()
+
+# ---------------------------------------------------------------------------
+# 编辑器用的编译命令（不产出制品）
+#
+# 板端目标只在交叉配置下存在，所以 host 配置里这些源文件拿不到编译命令，
+# clangd 就无法解析它们包含的厂商头（mpi_*、k_*、drv_*、nncase）。本目标只
+# 负责产出命令：EXCLUDE_FROM_ALL、不编译、不链接、无产物。SDK 路径由
+# k230_rtos_app 解析，这里不硬编码。
+# ---------------------------------------------------------------------------
+option(DART_EDITOR_COMMANDS "Emit compile commands for SDK-dependent sources" ON)
+
+if(DART_EDITOR_COMMANDS)
+    set(_editor_sources)
+    set(_editor_c_headers)
+    set(_editor_cxx_headers)
+
+    if(NOT DART_CAMERA_K230)
+        # dart_app 只在 DART_CAMERA_K230 下存在；host 配置里补上入口的编译命令，
+        # 否则 clangd 只能从别的源文件推断命令。
+        list(APPEND _editor_sources
+            "${_camera_dir}/frame_owner.cpp"
+            "${PROJECT_SOURCE_DIR}/src/app/main.cpp"
+            "${_dart_src}/recorder/k230/h264.cpp")
+        list(APPEND _editor_cxx_headers
+            "${_camera_dir}/k230/vicap.hpp"
+            "${_camera_dir}/k230/nonai_2d.hpp"
+            "${_camera_dir}/k230/sensor_sc132gs.hpp"
+            "${_dart_src}/inference/tensor_prep.hpp"
+            "${_dart_src}/recorder/k230/h264.hpp")
+    endif()
+    if(NOT DART_PWM_K230)
+        list(APPEND _editor_sources "${_dart_src}/pwm/k230/output.cpp")
+        list(APPEND _editor_cxx_headers "${_dart_src}/pwm/k230/output.hpp")
+    endif()
+    if(NOT DART_WIFI_K230)
+        list(APPEND _editor_sources
+            "${_dart_src}/streaming/k230/transport.cpp"
+            "${_dart_src}/streaming/k230/radio.c")
+        list(APPEND _editor_c_headers "${_dart_src}/streaming/k230/radio.h")
+    endif()
+    if(NOT DART_IMU_K230)
+        list(APPEND _editor_sources
+            "${_spi_dir}/iim42652.c"
+            "${_imu_dir}/k230/iim42652.cpp")
+        list(APPEND _editor_c_headers "${_spi_dir}/iim42652.h")
+    endif()
+
+    if(_editor_sources)
+        add_library(dart_editor_commands OBJECT EXCLUDE_FROM_ALL ${_editor_sources})
+        target_link_libraries(dart_editor_commands PRIVATE k230_rtos_app)
+        target_compile_features(dart_editor_commands PRIVATE cxx_std_23)
+        target_compile_options(dart_editor_commands PRIVATE
+            -Wall -Wextra -Wpedantic
+            $<$<COMPILE_LANGUAGE:C>:-std=gnu11>
+            $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions;-fno-rtti>)
+        target_include_directories(dart_editor_commands PRIVATE
+            "${PROJECT_SOURCE_DIR}" "${_dart_src}" "${_dart_include}" "${_hal_root}/include")
+        # 头文件本身没有编译命令，标记语言后 clangd 才会拿到本目标的包含路径。
+        if(_editor_c_headers)
+            set_source_files_properties(${_editor_c_headers} PROPERTIES LANGUAGE C)
+            target_sources(dart_editor_commands PRIVATE ${_editor_c_headers})
+        endif()
+        if(_editor_cxx_headers)
+            set_source_files_properties(${_editor_cxx_headers} PROPERTIES LANGUAGE CXX)
+            target_sources(dart_editor_commands PRIVATE ${_editor_cxx_headers})
+        endif()
+    endif()
 endif()

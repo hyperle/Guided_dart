@@ -1,229 +1,248 @@
-# Camera ACL
+# Camera
 
-C++ 通过命名模块 `dart.camera.*` 导入各职责，通过 `dart_camera_acl` 静态库
-取得 C ABI 依赖；不再提供 C++ 头文件。C 数据面保留 `.c` / `.h`。
-各模块独立编译；主机相机契约/适配测试与交叉应用完成最终链接。
+本模块是 K230 上的**相机硬件层**：独占 VICAP 与 NONAI_2D，向上只交付一种帧
+（1080×1280 RGB565）。识别、录像、推流都在 `src/`，通过下面三个值类型通信，
+不链接本模块的硬件实现。
 
-| 文件 | 类 / 职责 |
+## 文件
+
+| 文件 | 职责 |
 |---|---|
-| `frame_view.cpp` | `FrameView`，L3 只读帧数据 |
-| `interface.cpp` | `ICamera`、曝光/RAW10 布局、实际尺寸与取帧契约 |
-| `frame_lease.cpp` | `FrameLease` 的移动与释放语义，以及后端槽位与受限构造入口 |
-| `error.cpp` | 错误分类、上下文、原生码翻译及有界诊断文本 |
-| `k230/camera.cpp` | `Camera<N>`，K230 生命周期、曝光调整与 C ABI 适配 |
+| `interface.hpp` | 契约：编译期几何常量、`Status`、`FrameConsumer` / `FrameReleasePort` / `FrameOfferPort`、`FrameSource` 与 `create_frame_owner()` |
+| `frame_view.hpp` | 值类型：只读帧视图，带**真实**行跨度（含硬件对齐填充）、格式、身份与时间戳 |
+| `frame_lease.hpp` | 值类型：帧所有权（析构即归还，只能移动）与它依赖的 `FramePool` 端口 |
+| `frame_owner.cpp` | 组件：唯一采集线程 + 交付池，类就地定义、不配头文件 |
+| `k230/vicap.hpp` | 方法类：**唯一**调用 `kd_mpi_vicap_*` 的地方；dev/chn 配置、启停、dump/release |
+| `k230/nonai_2d.hpp` | 方法类：**唯一**调用 `kd_mpi_nonai_2d_*` 的地方；RGB888 → RGB565 硬件 CSC |
+| `k230/sensor_sc132gs.hpp` | 方法类：只走 MPI sensor；模式区间、曝光行数、模拟增益 |
 
-曝光设置通过 `Camera<N>::set_fixed_exposure_lines()` 完成：检查状态、查询后端
-行数范围并钳位，后端负责曝光编码和帧长调整。请求值、范围和实际指令仅在诊断
-上下文中保留，不再构造单独的规划结果或规划器。
+前三个是契约（被 `src/` 包含）；`frame_owner.cpp` 是组件，不配头文件，对外只经由
+`interface.hpp` 的 `FrameSource` 与工厂函数；`k230/` 下三个是只有组件使用的方法类。
 
-```cpp
-import dart.camera.k230.camera;
+`kd_mpi_vicap_*` 只出现在 `vicap.cpp`，`kd_mpi_nonai_2d_*` 只出现在 `nonai_2d.cpp`。
+这是"一个对象独占、一个线程调用、一个文件实现"的具体形式，新增代码不得绕过。
 
-auto created = dart::camera::k230::Camera<4>::create();
-if (!created) {
-    const auto& error = created.error(); // 直接持有错误值，无需解引用错误指针。
-    // 根据 error.kind() / error.code() 决定恢复动作。
-}
+## 数据面
+
+```
+VICAP（驱动自建通道池，6 块 1080×1280 RGB888，ISP 在线模式，不缩放不裁剪）
+      ↓ dump（帧的物理地址）
+惰性映射：首次见到的块物理地址 mmap 一次，之后复用；每帧 dcache 失效
+      ↓
+交付池：4 槽，全是 1080×1280 RGB888
+      ↓ 租约（移动）
+   detector —— 必经环节，帧的阈值与几何只有它关心
+      ↓ 处理完交还（FrameReleasePort）
+   router（src/app/frame_router.hpp）—— recorder 优先，其次 wifi
+      ↓ 谁都不接
+   归还池槽（只在采集线程上执行）→ 同时把 VICAP 帧 release 回驱动
 ```
 
-相机操作返回 `std::expected<T, CameraError>`。错误保存定长错误码、分类和上下文，
-可平凡复制，不使用继承、虚函数或动态分配。原生错误码以及传感器模式、帧几何、
-缓存、曝光和释放失败的专用诊断字段集中保留在 `error.cpp`。
-租约析构或移动覆盖时若释放失败，槽位用 `std::optional<CameraError>` 保存错误；
-相机下一次受保护操作先重试释放，再继续工作。无帧和容量耗尽仍是正常取帧结果。
+* 槽位预算：**4 = detector 双缓冲 2 + recorder 1 + wifi 1**。
+* 池空时不碰硬件：不 dump、不送 2D，帧留在驱动里被回收，计一次 `exhausted`。
+* 一帧只能被一个下游持有（要么 recorder，要么 wifi），所以租约是移而非共享，
+  不需要引用计数。
+* 跨线程归还只入队；**池槽始终只在采集线程上归还原通道**，VICAP 因此只有一个线程在调用。
+* `stride` 是硬件写入的真实行跨度（ISP 按 16 像素对齐，1080 → 1088，RGB888 每行 3264 字节）。
+  消费者不得假设密集存储。
+* **相机块是稀缺资源**：通道只有 `kChannelBuffers` 块，任何下游多占一块、占久了，
+  驱动就没有可写的块，采集会掉到远低于 120 fps（板上实测过 41 fps 的形态）。
+  因此下游必须在读完整帧后**立刻**归还租约，而不是把编码/落盘做完再还。
 
-L4 只依赖 `camera/frame_view.cpp` 与 `dart_camera_types`，应用组合根选择具体相机。
-业务采集流程注入 `ICamera`，不请求采集模式、分辨率、帧率、CSI 或缓冲池配置。
-`frame_info()` 只读回实际输出尺寸，供消费者预分配；逐帧尺寸和 stride 来自 `FrameView`。
-`Controls` 提供曝光与 RAW10 DDR 布局；K230 工厂从固件可用模式中选择，CSI 来自
-`CONFIG_MPP_SENSOR_DEFAULT_CSI`。硬件探测失败返回错误，应用停用采集并保留独立服务。
-代码通过主机回归和交叉链接验证；下面的硬件说明仍需真实板端验证。
+## 通道缓冲与映射：板上实测的四个事实（2026-11-30）
 
-## SC038HGS / Dart V1
+| 事实 | 证据 |
+|---|---|
+| `chn.buffer_pool_id` 被驱动忽略：传外部池时驱动仍自建一个同尺寸的池（两份 32640 KB），帧全部落在驱动池里，外部池白占 32.6 MB，MMZ（本板 69 MB）因此不足，VENC 的 `stream_pool` 直接分配失败 | `board_pool_probe`（外建池 / `--kernel-pool` 两条路径对比 MMZ 用量） |
+| 通道块**可以**被用户态 mmap 读取，按帧物理地址惰性映射即可，不需要持有池 | `board_pool_probe --kernel-pool`：8 个块的 `lazy_map` 全部成功 |
+| 帧必须**每帧失效数据缓存**：映射是 cached 的，DMA 写进来的像素不进 CPU 缓存，不失效就读到旧内容（"画面灰住/不更新"） | `kd_mpi_sys_mmz_invalidate_cache(phys, va, 块字节数)`；实测约 0.7 ms/帧 |
+| 块数直接决定交付帧率：4 块时相机交付 90 fps（识别线程平均占住一块 7.4 ms），6 块回到 119 fps | `dart_app` 状态行的 `frames=3563 attempts=3563 timeouts=0`（29.7 s ≈ 120 fps） |
 
-Dart V1 固件使用 CSI2 上的黑白 SC038HGS（640 × 480、RAW10 输入）。
-后端使用 `VICAP_WORK_ONLY_MCM_MODE`，数据流为
-`SC038HGS RAW10 → CSI/MCM → DDR → CPU 解包为灰度 Y8（RAW10 >> 2） → 识别/录像`。
-不启动 ISP 图像处理，不加载 XML/JSON，不缩放；不支持的传感器、非原生输出尺寸
-与自动曝光请求会明确报错。MCM 本身属于 ISP 子系统，但不经过 ISP 图像处理流水线。
+MMZ 与用户页池在这个板上都是硬约束：一块 = 4.18 MB（内核池），映射后同样吃用户页池
+（本板页池 ≈ 45.9 MB）。当前取 6 块，剩下给录像与识别工作区。
 
-本机 MPI 的 ONLY_MCM 仅接受 `VICAP_DUMP_YUV444` 选择器，并把 MCM 配置写成
-默认格式/stride。`k230/mcm.c` 用进程内 `--wrap=ioctl`，仅在本相机初始化期间
-将 MCM 配置改为 `VICAP_MCM_RAW10`、`width*2` 的保守 DMA 容量跨度和相机自建 VB 池。
-本机 SDK 将该字节跨度误填入 MCM 输入宽度，造成首帧超时；初始化后、启流前，
-后端校验寄存器符合已核查固件，再将 `0x90001204` 的输入宽度改回 640 像素，
-回读确认。只改宽度，不改 DMA 地址、容量和中断；映射或配置检查失败时释放资源并报错。
-此 dump 选择器直接取 MCM 缓冲，不进行 YUV 转换；返回帧仍被 SDK 错标为 YUV444，
-具体标签为 `PIXEL_FORMAT_YVU_SEMIPLANAR_444`（29），不是 PACKAGE_444（42）。
-stride 字段不可信。实测 RAW10 数据每行紧凑存储 800 字节，独立于保守 DMA 容量跨度。
-帧验证使用此数据行跨度和所属 VB 池，原帧信息原样归还。
-MCM 固定四槽环形数组，配置缓冲数固定为 4，不随 CPU 租约容量增长。
-构建检查已核查的用户态/内核 VICAP 库 SHA256；清单由后端的
-[`k230/mcm_abi.json`](k230/mcm_abi.json) 持有，正式构建与独立 RAW 探针共用。
-更新 SDK 时必须重新核查私有接口，再更新这份清单。
+## 编译期固定的东西
 
-`Controls::raw10_layout` / `--raw-layout` 默认 `packed10-lsb`：每 4 个 RAW10 像素
-按低位连续打包为小端 40 位字。这与 CSI 线上 MIPI RAW10 的排列不同。
-2026-10-20 实板渐变图全部 307,200 像素符合连续规律，8 帧短时到达约 96 FPS。
-当前 K230 后端只接受这个已验证布局；通用解包工具仍保留三种候选格式供其它数据分析。
+型号、模式、几何、格式全部在编译期决定，运行期不再探测、不再纠正：
 
-`c_api/raw10.c` 通过 `dart_camera_raw10_gray()` 执行 `raw10 >> 2`，输出线性灰度 Y8。
-不做黑电平校正、gamma 或阈值二值化；每个公开租约拥有独立的预分配 CPU 灰度缓冲。
-RAW dump 在转换完成后立即归还，录像持有灰度缓冲不会占用 DMA 环。
-识别器和录像使用同一帧。`--threshold` 仅控制候选提取，`--min-contrast` 控制候选与
-背景的最小亮度差；两者均不修改相机像素。默认 PGM 和可选 PNG 保留灰度，
-显式选择 DBV/PBM 时才在录像器内按 `--threshold` 导出二值图。软件镜像在解包时完成。
-C ABI 已升至 6，移除了相机二值阈值配置；相机消费者与 CanMV 解释器需一起重新编译。
+| 项 | 值 |
+|---|---|
+| 传感器 | SC132GS，`sc132gs_csi`，CSI 口来自 `CONFIG_MPP_SENSOR_DEFAULT_CSI` |
+| 模式 | 1080×1280 @120fps，`VICAP_LINERA_MODE`，RAW10 over CSI |
+| 输出 | 1080×1280 **RGB888**（VICAP 原生输出，不经 2D CSC），`pixel_aspect = 1` |
+| 通道 | 单通道，`scale_enable`/`crop_enable` 均关闭，输出即原生几何 |
+| 通道缓冲 | 6 块，驱动自建池（`VB_INVALID_POOLID`） |
 
-应用默认通过曝光接口设置 **400 行**（`--exp 400`），K230 后端使用现有
-`kd_mpi_sensor_reg_read/write`，将曝光编码 6400（`0x01900`）和帧长 `VTS=600`
-放在同一寄存器组中提交，并读回核对。`--exp 0` 明确保留固件初始化的曝光。
-无需修改 SDK 驱动默认值或重新烧录固件，也不依赖内部 Pixel CLK 的微秒换算。
-像素时钟和 HTS 不变时，400 行曝光时间是原 128 行的 3.125 倍，帧长保持
-`VTS=600`。`--rec-fps` 仅控制录像按接收时间抽帧。
-开机清单使用 400 行曝光、VTS=600，为约 60 FPS 录像留出采集余量。
+运行期只保留两类检查：SDK 返回值，以及"这一帧和我配的一致吗"（格式/几何/池归属）。
+配置校验、跨字段组合校验、"0 表示自动"的隐藏语义都不存在——非法状态表达不出来。
 
-板端先验证 RAW10 排列、首帧、灰度图和稳定录像，再标定像素时钟、黑电平、
-亮度响应与缓存一致性；主机模拟和交叉编译不能验证这些硬件行为。
+ISP 各处理块在 `configure_pipe()` 里"整字写 1 再清位"，所以"在用哪些块"可审阅。
+`ae`（曝光由应用固定下发）、`af`、`ahdr`、`dnr3` 关闭；**`wb` 与 `awb` 也关闭**：
+这两位一旦打开，ISP 改按 `_auto.json` 的自适应参数运行，`manual.json` 里标定好的
+固定增益 `CManualWb` 就被覆盖（K230 ISP 初始化配置指南："当模块自适应功能使能时，
+ISP 将按该模块自适应功能的设置进行运行"）。其余块沿用 SDK 样例的值，未单独复核。
 
-## Exposure
+> 11-30 曾把 `wb`/`awb` 打开过，当时画面确实回到中性；但同一次实验也证明打开自适应
+> 就等于放弃 `CManualWb`。当时关掉后测到的整帧 `B≈113 / R≈58 / G≈54`（B/G≈2.1）
+> 与现在这组出厂增益（B×2.51、raw≈0.96）对得上——偏蓝来自**增益**，不是来自
+> "关掉 WB 块"这件事。现在统一走固定增益：白平衡只有一处真值，请不要把这两位再打开。
 
-The C++ and C exposure APIs use integer sensor lines; ABI version 5 rejects
-configurations with the old microsecond semantics. `Controls::initial_exposure_lines`
-defaults to zero (preserve initialization), while the application defaults to 400.
-Startup and later adjustments use the same setter and line range, 4..65509.
-The C++ adapter clamps requests; the C backend rejects values outside that range.
+## 白平衡与色彩（唯一真值：ISP 参数文件的 `CManualWb`）
 
-The SC038HGS backend chooses `VTS=max(600, lines+11)`, encodes exposure in
-1/16-line units, and submits both values in Group 0. Reserved register bits and
-sensor gain are preserved. A failed write, commit or readback faults the camera
-until stop/deinit/init resets the sensor; startup failures roll back the stream.
-The SDK's clock-dependent exposure/fps APIs and their timing cache are unused.
-After changing frame length, the backend reports fps as unknown rather than
-retaining the mode table's old rate. AUTO remains unsupported by the RAW backend.
+ISP 没有给应用留下运行期可用的增益接口，三条路都不通：
 
-## Ownership
+| 途径 | 结论 |
+|---|---|
+| `kd_mpi_sensor_wb_set` | SC132GS 驱动没有 `sensor_set_wb`（`sc132gs_isp_status` 里 `use_sensor_awb = K_FALSE`），ioctl 直接返回 "sensor_set_wb is null" |
+| `kd_mpi_isp_set_dev_attr` / `set_chn_attr` | `k_isp_dev_attr.module_cfg` 只有 enable/mode，没有增益字段；API 注释也写着 "Will not be effective" |
+| `pipe_ctrl.bits.awb_enable` | 打开后逐帧均值不变（本板没有注册 3A 库），AWB 不会收敛；而且会顶掉 `CManualWb`，等于放弃标定 |
 
-Create one `dart_media_t` at startup and inject it into the camera. It owns global
-VB initialization/exit. Do not coexist with independently initialized raw SDK
-VB users, create multiple media owners, or destroy it before all consumers have
-finished. This slice reserves DEV0/CHN0 and allows one attached camera per owner.
-No application-level mutable global state is used to pretend these resources
-are independent.
+所以白平衡只有一处真值：SDK 源
+`src/rtsmart/mpp/userapps/src/sensor/config/sc132gs-1080x1280_manual.json` 的
+`CManualWb.gain`（`gen_isp_config_bin` 打进 `images/bin`，板端读 `/bin/sc132gs-1080x1280_manual.json`）。
+它**只在开机时解析**：改完必须重新 `k230 make` 并烧录（或替换板端 `/bin` 同名文件后重启）。
 
-The camera owns a four-block RAW pool. During start, it uses one startup dump to
-verify that pool, validates each existing block through the public VB handle
-queries, and maps every block before returning to the application. The SDK's
-documented pool/block handle encoding is used only for these startup queries;
-no blocks are taken from VICAP or released through the VB API. Camera teardown
-unmaps all blocks, deinitializes VICAP, then destroys its pool.
-Acquisition invalidates the RAW DMA cache, converts into a per-slot CPU buffer,
-and releases the RAW dump before returning a grayscale Y8 lease (`stride == width`).
-No allocation, mapping or unmapping occurs in acquire/release.
-The caller injects a lease capacity: up to `max_outstanding_frames` frames may be
-outstanding at once, each carrying a distinct token, and release order is free. A
-lease carries owner identity and token; stale/double/wrong-owner releases are
-rejected. RAW release failure prevents publishing a frame; failed cleanup keeps
-the dump for an explicit teardown retry and marks the camera faulted.
-Stop/deinit return BUSY while any lease is outstanding. Copies of frame structs
-are aliases, not additional references.
+当前值仍是 SDK 出厂值，也是画面偏蓝的原因：
 
-Capacity is bounded twice: by the ceiling in `error_codes.h`
-(`DART_CAMERA_MAX_OUTSTANDING_FRAMES`) and by `channel_buffers`, which bounds CPU
-grayscale lease slots. Requesting more is a configuration error. RAW DMA has a
-separate fixed four-buffer ring.
-When every slot is already held, acquire does not touch the driver at all: it
-reports `DART_CAMERA_E_LEASE_EXHAUSTED`, the frame stays in the driver pool and is
-recycled there. That is a drop, not a failure, so a pipeline counts it instead of
-logging an error. On the C++ side the capacity is a compile-time parameter of the
-factory (`dart::camera::k230::Camera<N>::create`), which sizes the lease slots statically and
-removes the per-frame allocation; `capacity()` and `outstanding()` let a producer
-apply its own bounded-drop policy before calling `acquire()`.
-
-A lease must be released before the camera is destroyed. Destroying the camera
-first does not free the frame — the data plane refuses to stop while a lease is
-active — so such a lease is detached and a later release reports a stale lease
-instead of reaching into a destroyed object. The SDK handles are retained for an
-explicit retry rather than dropped silently.
-
-Startup/shutdown may allocate/free. Shutdown order is release frame, camera
-deinit, camera destroy, media destroy. Failed cleanup retains handles and pool
-ownership; retry deinit, do not free or close the media owner. Internal rollback
-failure sets FAULTED, preserves the primary and cleanup native codes and permits
-cleanup retries. Objects must not be used after successful destroy.
-
-The internal C ABI accepts zero sensor width/height/fps to select a supported
-mode; zero output width/height follows that mode. Resolved geometry is validated
-before allocation. A zero fps value means no rate request, and drivers may report
-an unknown rate. Explicit internal diagnostic requests require a match for each
-requested value. CSI port numbering is 0/1/2 and comes from firmware board configuration.
-Output width must be a multiple of 32, height must be even, and output cannot
-upscale. HDR is unsupported. Automatic selection cannot replace a missing sensor
-driver or its initialization register table.
-
-`received_us` is CLOCK_MONOTONIC receipt time, not exposure time. `source_pts`
-is the untouched SDK timestamp with SOURCE_PTS_UNVALIDATED set. Its timebase,
-sampling epoch and relationship to IMU time must be established on the board
-before it enters control or tracking.
-
-## Build
-
-Host:
-
-```sh
-cmake -S . -B /tmp/dart-camera-host -DDART_CAMERA_K230=OFF
-cmake --build /tmp/dart-camera-host --parallel
+```
+CManualWb.gain = [1.1227, 1.0, 1.0, 2.5118]   # [R, Gr, Gb, B]；蓝通道被乘 2.51 倍
+板端实测画面通道比 R/G = 1.105、B/G = 2.403
+反推 raw：1.105/1.1227 = 0.98、2.403/2.5118 = 0.96 —— 原始画面本来就接近中性
 ```
 
-Board targets use installed SDK headers/libraries and an explicit toolchain:
+即偏蓝是这组增益造成的，不是传感器。黑白电平与色彩矩阵目前**不是**色偏来源，
+标定 WB 时不要一起动：
 
-```sh
-cmake -S . -B /tmp/dart-camera-cross \
-  -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-riscv64-musl.cmake \
-  -DK230_TOOLCHAIN_DIR=/path/to/riscv64-musl/bin \
-  -DK230_SDK_ROOT=/mnt/mydata/kRTOSSDK \
-  -DDART_CAMERA_K230=ON
-cmake --build /tmp/dart-camera-cross \
-  --target dart_camera_k230 dart_camera_acl
+```
+Bls.bls       = [32, 32, 32, 32]                        # 四通道相等，不引入色偏
+CCcm.ccmatrix 三行各自求和 = R 1.0000 / G 1.0000 / B 1.0000  # 灰进灰出
 ```
 
-`K230_MPP_LIB_DIR` and `K230_LINK_SCRIPT` are explicit override points for other
-SDK builds. The C++ ACL uses C++23 and `-fno-exceptions -fno-rtti`.
-No C++23 fallback implementation is introduced. The v1 probe targets are removed.
+标定步骤：
 
-## Validation
+1. 目标光源下先**完全遮住镜头**采黑电平，再放灰卡/白纸采白电平——两步必须同一曝光、
+   同一增益、同一光路。`tools/capi/scripts/sc132gs_wb_calibrate.py` 按这个顺序引导，
+   量的是三通道电平（黑场的每通道黑电平、白场的每通道白电平）；
+2. 增益只由**扣掉黑电平之后的白电平比例**决定：`relative_gain = [Ḡ'/R̄', 1, 1, Ḡ'/B̄']`
+   （撇号表示已扣黑电平），结果写 `/sdcard/sc132gs_wb_calibration.json`；
+   扣黑电平**在线性域做**：ISP 的 WB 增益是线性乘子，输出码值却过了一遍 gamma，
+   在码值域相减会把黑电平的相对权重算大。工具里 `GAMMA = 2.2` 近似这条曲线，
+   两个域都算、方向不一致就告警（见下面板端实测）；
+3. 用 `tools/capi/scripts/sc132gs_wb_apply.py` 把 `relative_gain` 乘进
+   `/bin/sc132gs-1080x1280_manual.json` 的 `CManualWb.gain`（自动备份 + 回读校验）；
+   也可以按脚本打印的数值手写，此时 `gain_new = [gain_old_r × Ḡ/R̄, 1, 1, gain_old_b × Ḡ/B̄]`
+   （先试 `[1.0, 1.0, 1.0, 1.0]`，对当前这组出厂值往往就已经中性）；
+4. 重启采集（重跑取帧脚本或重启 `dart_app`）后才生效；出厂镜像要 `k230 make` + 烧录；
+5. 用白卡复查输出的 `a`、`b` 应接近 0，并与标定脚本打印的"写入后白卡预期码值"对照。
+   测量落在 CCM 与 gamma 之后，修正只是一次线性近似，不中性就重跑第 1 步迭代；
+6. 按新画面重测 `src/detector/color.hpp` 的 Lab 阈值——换镜头、换光源、改曝光同理，
+   否则色域阈值会整体偏移。
 
-Host tests check C11 layout, C++23 expected, configuration bounds, fractional
-clamping, microseconds-to-seconds conversion, invalid/nonfinite ranges, frame
-lease transitions and adapter error propagation. Explicit test fakes are not
-MPP compatibility code and cannot validate DMA or SDK rollback behavior.
+两条通道差异写在这里避免下次重踩：现固件是 `VICAP_WORK_ONLINE_MODE`，RAW10 直接进
+ISP、不落 DDR，所以标定量的是**ISP 之后的 RGB565**，拿不到 ISP 前的 Bayer 四相位；
+旧 RAW10 脚本因此改成了相对修正比。工具的判据与限制见
+[`tools/capi/README.md`](../../../../tools/capi/README.md)。
 
-On 2026-10-10, all four GNU 13.3 host tests passed. The installed RISC-V musl
-GCC 12.0.1 toolchain compiled and statically linked the C camera probe, real C++
-adapter probe and expected probe with the local SDK. Actual board execution is
-**BLOCKED: hardware validation pending**.
+> **2026-12-01 板端实测**（遮镜头 + 白卡，曝光 2500 µs / 增益 1.0，CanMV Sensor 后端）：
+> 两次遮挡镜头分别读到 `[R,G,B] = [72.5, 57.7, 102.6]` 与 `[57.0, 56.1, 117.8]`
+> （后者 stdev 仅 0.5/0.6/3.9 码、帧间 cv 0.03%），白卡 `[180.1, 157.1, 187.5]`。
+> 黑电平按 `CManualWb` 出厂增益排序（B 的 2.51 倍最大），说明它是**传感器残留黑电平
+> 被 ISP 固定增益放大、再被 gamma 抬起**的产物，不是漏光。**这才是"暗部偏蓝"的来源**：
+> 换增益治不好——增益会同时缩放黑电平和信号，暗部仍被 B 通道偏置顶着。
+>
+> 按 ISP 的实际链路 `Bls → CManualWb → CCcm → CGamma64` 反推（参数读自场景文件）：
+> 传感器黑电平约 `[71, 67, 93]` 码（RAW10，另一次测量给出 `[78, 62, 74]`），而
+> `Bls.bls = 32` 只扣掉了一部分。残留 39/35/60 码经 B 通道 2.51 倍增益与 CCM 放大，
+> 就是 118 码那个 B 电平。
+>
+> 已按 `STEP = 0.9` 把场景改成 `Bls.bls = [67, 63, 63, 86]`（`sc132gs-1080x1280_manual.json`
+> 与 `sc132gs-640x480_manual.json` 都改了；估计仍有模型误差，故未一次扣满）。预测遮挡
+> 镜头读到 `[40, 41, 54]`，待板端重启后复测确认；脚本是
+> [`tools/capi/scripts/sc132gs_bls_apply.py`](../../../../tools/capi/scripts/sc132gs_bls_apply.py)。
+>
+> 注意下限：本 SDK 的 `CGamma64` 是标准曲线（首点 154/1023），输入 0 也会输出约
+> **38 码**。所以修好 `Bls` 之后遮挡镜头仍会读到 38–45 码，那是色调曲线的设计值，
+> 不是没扣干净；要更低只能改 gamma，而那会整体改变识别阈值。
+>
+> **2026-12-02 二次实测（`Bls=[67,63,63,86]` 烧录后）**：遮挡镜头 `[51.9, 53.4, 74.2]`
+> （B 从 117.8 降到 74.2，暗部 B/G 由 2.10 降到 1.42）。这一轮给出三条硬结论：
+>
+> 1. **换曝光、严遮光后black 数值一模一样** —— 剩下那 ~52 码不是漏光，也不是黑电平，
+>    是管线里的固定偏置（低于它的量 Bls 扣不掉）。
+> 2. **R/G 对 `Bls` 几乎不响应**（实测斜率 −0.15 / −0.09 码每单位），只有 B 响应明显
+>    （−0.81），说明 B 还有 raw 域残留、R/G 已经扣到位。继续整体加大 Bls 只会在 B 上过扣。
+> 3. **CCM 会把 B 的偏置串进 R/G**：`ccmatrix` 的 R 行对 B 的系数是 −0.219，所以减少 B
+>    的偏置会让 R 反而**升高**。因此 B 的 `bls` 不是越大越好，存在极值点。
+>
+> 据此把 `Bls.bls` 定在 `[67, 63, 63, 106]`（B 只加 20），并把白场结果写进
+> `CManualWb.gain = [1.098264, 1.0, 1.0, 2.494760]`（相对修正比 R 0.978、B 0.993）。
+> 预期：遮挡镜头 `[57, 54, 58]` 左右（三通道拉平），白卡 `[159, 160, 159]`。
+> 另一个结论值得记住：**"暗部发蓝"从头到尾都是黑电平偏置造成的，白点增益一直没大问题**
+> —— 偏置修掉之后，需要的增益修正只有百分之几，出厂值本来就接近中性。
+>
+> **2026-12-02 定标结果**（曝光回 2500 µs，白卡够亮：白电平 `[163.3, 161.4, 174.4]`、
+> 信号 98–113 码、信噪比 23–40、两域方向一致）：线性域相对修正
+> `[0.9627, 1, 1, 0.8202]`，落到场景里是
+> **`CManualWb.gain = [1.057304, 1.0, 1.0, 2.046167]`**，`Bls.bls = [67, 63, 63, 106]`。
+> 预期白卡 `[160.5, 161.4, 159.4]`（B/G 0.99）、遮挡镜头 `[60, 63, 56]`。
+> 与出厂值对比：R 由 1.1227 降到 1.0573（−5.8%）、B 由 2.5118 降到 2.0462（−18.5%）。
+> 暗部因此会从 B/G 0.98 变成 0.89（微微偏绿黄），这是"固定偏置不随增益缩放"的必然结果
+> —— 想两头都中性，只有动 `CGamma64`，而那会推翻检测阈值，不在本次范围内。
+>
+> 另一个后果：这组工况下 B 的黑电平曾经大于它的白场信号，码值域扣黑会把 B 的修正
+> 方向算反，标定脚本因此在两个域方向不一致时告警。
 
-On 2026-10-18, all 11 current host tests and the ASan/UBSan camera pool regression
-passed, and the board application linked against the updated SDK. The pool
-regression now covers monochrome YUV, padded Y stride, independent leases,
-unknown-clock exposure errors, scene/parse/init rollback, restart and cleanup
-failure retries. Run it with `bash .script/check-camera-pool.sh`.
+## 识别侧增益（`camera::WhiteBalance`，默认中性）
 
-On 2026-10-19, the SC038HGS mono XML/JSON scene and OFFLINE YUV420 application
-completed a 90-second board run: 7183 frames acquired and 785 PGM images written,
-with zero acquisition, detection, write or release errors. Camera stop/destroy
-succeeded and the next launcher cycle acquired frames again. Returned 640x480
-Y images are very dark (sample range 9..19); exposure and image quality remain
-unvalidated. The observed application rate is not a sensor clock measurement.
-Evidence: `records/camera-yuv-bringup-2026-10-19/RESULT.md`.
+`camera::WhiteBalance`（`interface.hpp`）只做"不改固件也能临时纠偏"：
+`detection::ColorTable::Prepare()` 建表时把桶中心 RGB 缩放到等效中性再换算 Lab
+（4096 项表只建一次，成本为零）。**默认必须是 1:1:1**——ISP 已经做过固定增益，
+这里再乘一次就是重复校正；只有要绕开重新烧录时才填实测比例。
+代价是仅识别侧生效：2D CSC 是纯矩阵、没有增益，录像画面仍保留 ISP 原始色偏。
 
-The preceding dated YUV board results describe the former ISP path. On 2026-10-19,
-the RAW10/binary path passed host tests, the ASan/UBSan lifecycle regression and
-K230 cross linking. Real RAW10 packing, DMA behavior and image quality remain
-pending board validation; those YUV results do not validate this path.
+## 曝光与增益
 
-Board acceptance must verify SDK pool compatibility, cache freshness under
-DMA, stable frame timing, actual exposure/line quantization, warm restart and
-cleanup/release failures. Correlate raw PTS with a known timing reference and
-inspect real images; compile/link success and a single luma sample are not
-evidence of visual correctness or performance.
+`FrameOwner::request_exposure(exposure_us, gain_milli)` 任意线程可调，只写一个请求槽；
+采集线程在下一帧 `dump` 之前应用。**曝光单位是微秒**：驱动按行量化（本板
+1 行 = 6.1728 µs、增量 1/16 行 ≈ 0.386 µs），这层换算只在
+`sensor_sc132gs.hpp` 里，接口和标定脚本看到的都是物理量。因此：
+
+* 请求方（detector）天然知道自己请求了什么曝光，也就能选中对应阈值，帧上不需要再带一份副本；
+* I2C 往返不占调用方线程，也不与采集线程并发访问同一个 sensor fd。
+
+回读与实际申请值不一致时**不再**把相机判为故障（那会让逐帧改曝光的用法一碰就停流），
+只把实际生效值报给调用方（同样以微秒回报）。SC132GS 走 `intg_time`，不改帧长，
+所以改曝光不改变帧率；120 fps 下上限约 8333 µs（1350 行）。
+
+## 生命周期
+
+`FrameOwner::create` → `start` → `stop`。`stop()` 在仍有租约在外时返回 `DART_E_BUSY`：
+消费者必须先停止并交还帧。析构顺序是消费者 → 采集线程 → 相机对象。
+
+## 验证状态（2026-11-30，`k230d_rtos_dart_v1`）
+
+已通过：
+
+1. 采集交付 **120 fps 无丢帧**：29.7 s 跑出 `frames=3563 attempts=3563`，
+   `timeouts=0 exhausted=0 dropped=0 errors=0`（`dart_app` 状态行）。
+   裸 dump 上限由 `board_dump_rate` 实测 120.7 fps，所以这已经是传感器满帧率；
+2. 识别与录像同时跑：检测器 **2.1 ms/帧**（帧周期 8.33 ms 的 25%；
+   当时用帧级打点量的，该打点已移除），录像 30 fps、`written` 跟得上 `accepted`；
+3. 停流-重启循环：多次试跑 `stop_stream rc=0`，无残留 VB。
+
+识别侧的关键取舍（都在板端量过，不是估算）：
+
+| 做法 | 单帧全图扫描 | 说明 |
+|---|---|---|
+| 1080×1280 RGB888，step=2 每帧扫一半行 | 8.6 ms | 超帧周期，交付掉到 ~99 fps |
+| 同上，step=3 + 相位逐帧轮换（当前） | **2.1 ms** | 每帧只读 1/3 的行，连续 3 帧覆盖全画面（120 fps 下 25 ms），交付 120 fps |
+
+降采样只影响"种子落在哪一帧"，连通域填充仍是逐像素，所以候选形状不受影响；
+≥3×3 像素的灯在任意相位下都会被打中，小于这个尺寸的目标本就低于 `min_area`。
+
+未通过 / 待办：
+
+1. 画面颜色（见上文"白平衡与色彩"）：`CManualWb` 还是 SDK 出厂值，画面偏蓝，
+   彩灯识别目前无法命中真实目标；
+2. 曝光/增益请求的生效延迟与回读误差未单独测量；
+3. `kChannelBuffers` 从 6 再往上加会撞用户页池（每块多 4.18 MB 映射）。

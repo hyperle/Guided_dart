@@ -1,7 +1,7 @@
 # 板端调试手册（v2 工作流）
 
 状态：可执行的调试手册。当前仓库已有可部署 ELF（`launcher`、`dart_app`）与
-构建/部署脚本，启动链路见 [`LAUNCHER_DESIGN.md`](LAUNCHER_DESIGN.md)。
+构建/部署脚本，启动链路见 [`src/launcher/README.md`](../src/launcher/README.md)。
 **板端尚未验证**：凡本文档中的板端结论都必须以真实串口日志与样本为准。
 
 这份手册服务于“用户态业务程序”的板端验证，不调试固件本身。每次试验记录 Git commit、应用名、参数版本、板端固件版本、工具链、日志目录和原始样本。
@@ -10,13 +10,14 @@
 
 部署前必须满足：
 
-- 业务入口位于 `src/dart_entry.cpp`，L4 编排按功能位于 `src/{startup,vision,recording,diagnostics}/`，目标在 `src/CMakeLists.txt` 中声明；
+- 业务入口与装配位于 `src/app/main.cpp`，组件工厂在 `src/component.hpp`；
+  检测、控制、录像、推流组件位于 `src/{detector,control,recorder,streaming}/`；
 - `bash .script/build-rtos <目标名>` 能生成 ELF；
 - 交叉构建、链接脚本（SDK `link.lds`）和 SDK 依赖明确；
 - 版本化参数和日志 schema 已写入应用配置；
-- 板端有安全的停止/回收路径（`--seconds` 或 SIGINT/SIGTERM，退出逐 step 留日志）。
+- 板端有安全的停止/回收路径（`config::kRunSeconds` 或 SIGINT/SIGTERM，退出逐 step 留日志）。
 
-当前可直接部署的两个目标：`launcher`（进程启动与监督）、`dart_app`（业务应用，当前接入采集、识别和录像）。
+当前可直接部署的两个目标：`launcher`（进程级拉起、console 落盘与单实例锁）、`dart_app`（业务应用：采集、识别、控制、录像、推流）。
 板端 msh 里的第一步永远是 `/sdcard/app/launcher -t`（只校验清单，不启动进程）。
 
 ## 1. 排查顺序
@@ -32,22 +33,13 @@
 ## 2. 构建与部署
 
 ```bash
-bash scripts/build.sh --all                    # -> build-cross/{launcher,dart_app}/...
-bash scripts/deploy.sh --all <板子IP> --list    # scp + md5 校验（有网络时首选）
-bash scripts/deploy-sdcard.sh /media/$USER/<卡> # 无网络：读卡器直写
-bash scripts/deploy-sdcard.sh 'gphoto2://Kendryte_CanMV_001000000/store_ffff0001'  # 板子用 USB 挂着（MTP）
+bash .script/build-rtos
+bash .script/deploy-rtos
 ```
 
-**MTP（gphoto2）部署的两个硬事实**（2026-10-13 实测）：
-
-| 现象 | 实测数据 | 结论 |
-|---|---|---|
-| 覆盖已存在的文件 | `cp -f` 返回 0，文件变成 **0 字节** | 绝不能覆盖，必须先删/改名再写 |
-| 覆盖之后继续写 | 换成全新文件名也全是 0 字节，`gio mount -u/-m` 无效 | 板端 MTP 已坏，只能拔插 USB / 重启板子 |
-| 存储映射 | `store_ffff0001` 根目录有 `revision.txt` | 它是板端 `/sdcard`（要部署的目标）；`store_ffff0002` 是 `/data` |
-
-`deploy-sdcard.sh` 已按这些事实写成：写探针自检 → 写临时名并校验大小+md5 → 删旧名 → 改名 →
-再校验；任一步失败就中止且不动板上文件。板子没有网络又要反复换版本时，走读卡器最稳。
+传输方式和地址通过 `.script/board.env` 或环境变量配置，详见
+[脚本说明](../.script/README.md)。早期 FUSE 覆盖的零字节实验仅适用于当时路径，
+不构成禁止 GIO/MTP 部署的工程约束；当前脚本以上传后的完整回读校验判断成功。
 
 ```text
 配置 SDK/toolchain → 构建一个 src/ 下的目标 → 获得 build-cross/<目标名>/<目标名>
@@ -56,20 +48,44 @@ bash scripts/deploy-sdcard.sh 'gphoto2://Kendryte_CanMV_001000000/store_ffff0001
 ```
 
 部署清单至少包含 ELF、应用参数、日志配置和 schema 版本。不要把固件镜像、BSP 或 SDK
-输出目录提交进业务仓库。首次验证建议带有界运行时长（`--seconds`）和禁用录像的开关
-（`--record off`）。板端第一次接触新配置时，先 `/sdcard/app/launcher -t` 校验清单。
+输出目录提交进业务仓库。首次验证建议带 `config::kRunSeconds` 有界运行；组件开关是编译期常量，要改录像/推流等
+得改 `src/app/config.hpp` 后重编。板端第一次接触新配置时，先 `/sdcard/app/launcher -t` 校验清单。
 
 ## 3. 日志契约
 
 日志由应用/运行时的决策边界写出，叶子 C 模块只返回状态。每条结构化错误包含：
 
 ```text
-ts_ms level module op code native detail action count msg="..."
+[功能标签] ts_ms level module op code native detail action count msg="..."
 ```
 
-日志必须使用单调时间、稳定错误枚举和限频；一行不超过 512 字节并以换行结束。正常“未检测到目标”、ROI 无连通域、候选被拒绝只进入计数器/CSV，不刷错误日志。信号处理器只做异步信号安全的最小写入。
+日志使用单调时间、稳定错误枚举和限频；正文缓冲 512 字节，带标签的整行槽位 640 字节，
+截断后仍以换行结束。正常“未检测到目标”、ROI 无连通域、候选被拒绝只进入计数器/CSV，
+不刷错误日志。信号处理器只做异步信号安全的最小写入。
 
 启动日志应依次证明：应用版本/参数 → SDK/设备探针 → 帧池和工作区 → 线程/队列 → 第一帧时间戳。任何一步停住，先定位最后一个成功边界。
+
+### 实时查看日志
+
+默认只写文件。前台运行时显式打开后台控制台镜像：
+
+```text
+msh> /sdcard/app/dart_app
+# 想有界运行/镜像串口：改 config::kRunSeconds / kLogConsole 后重编部署
+```
+
+第二条只输出控制台。镜像写到 stderr，即当前固件提供的控制台设备；通过 launcher 启动时，
+stderr 被收集到 `<app>.console.log`，需要串口现场观察时应前台运行。
+镜像限速 30 行/秒、初始突发 30 行，超额累计并以 `op=console_dropped` 汇报；
+文件日志队列满或竞争锁时累计 `op=log_dropped`，避免串口或磁盘阻塞采集线程。
+`write.pause` 暂停时文件与镜像一起停；普通日志、检测 CSV、录像、IMU Session 与 launcher
+均不显式调用文件同步，也没有周期性 stdio 刷新。复制录像和 CSV 前应先停止写入、等待关闭。
+
+`[vision] op=vision_status` 与 `[app] op=timing` 给出窗口内采集/检测/流水线耗时；
+`[record] op=recorder_timing` 和 `op=recorder_io` 给出会话累计的编码、复制、写盘耗时。
+`op=buffer_status` 的 `rec_buffered / rec_buffer_high_water / rec_buffer_dropped` 用于判断
+短时写盘停顿是否耗尽缓冲。`tools/rec_stall_report.py` 可离线分析 PNGS、H.264、DBV、PGM/PBM，
+分别报告输入间隙、成功保存源帧间隙及 `buffer_full` 数量；CSV 时间戳不是磁盘写入完成时间。
 
 ## 4. 采集和帧池
 

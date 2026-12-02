@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.28)
 # K230D / K230 RT-Smart 用户态业务应用仓库（与固件无关）
 #
 # src/ 按功能放 L4 调用与策略；include/ 声明下层接口和实现库，
-# runtime/ 保留启动器和独立 IMU 服务。各目录分别声明本目录目标。
+# runtime/ 负责应用装配、组件执行、启动器和独立 IMU 服务。各目录分别声明本目录目标。
 # 业务应用 dart_app 与进程启动器 launcher 分别生成 RT-Smart 可执行程序（ELF）。
 #
 # 构建方式（交叉编译，目标 rv64imafdcv / lp64d，musl 静态链接）：
@@ -19,15 +19,17 @@ cmake_minimum_required(VERSION 3.28)
 
 project(k230d_rtos_apps LANGUAGES C CXX)
 
+option(DART_BUILD_TOOLS "Configure optional developer tools and examples" ON)
+
 # C data-plane modules use a strict C11 ABI; the orchestration/control plane
-# uses C++23 (notably std::expected) and C++20 named modules.
+# uses C++23 (notably std::expected) with ordinary headers and sources.
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-include(cmake/modules.cmake)
+include(cmake/targets.cmake)
 
 # ---------------------------------------------------------------------------
 # K230 RTOS SDK 根目录（本机默认；若 SDK 在其他路径，用 -DK230_SDK_ROOT=... 覆盖）
@@ -128,16 +130,31 @@ endif()
 # 模块子目录只放源码，不再各自持有 CMakeLists.txt。
 find_package(Threads REQUIRED)
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/include")
-add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/runtime")
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/src")
 
-if(CMAKE_CROSSCOMPILING)
+# 开发者目标在按需重建：目录不存在时不得影响业务目标的配置与编译。
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/probes/CMakeLists.txt")
+  add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/tools/probes")
+endif()
+if(CMAKE_CROSSCOMPILING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/pwm_swing/CMakeLists.txt")
   add_subdirectory(tools/pwm_swing EXCLUDE_FROM_ALL)
 endif()
 
 include(CTest)
-if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
-  add_subdirectory(tests)
+option(DART_BUILD_TESTS "Build host regression tests" OFF)
+# 板端探针（tests/hardware/board/）只在交叉构建下存在，手工运行，不进 ctest。
+option(DART_BUILD_BOARD_PROBES "Build board hardware probes (cross only)" ${CMAKE_CROSSCOMPILING})
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
+  if(CMAKE_CROSSCOMPILING AND DART_BUILD_BOARD_PROBES)
+    add_subdirectory(tests)
+  elseif(DART_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
+    add_subdirectory(tests)
+  endif()
+endif()
+
+# Standalone component reference; build explicitly with --target component_example.
+if(DART_BUILD_TOOLS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/component_example/CMakeLists.txt")
+  add_subdirectory(tools/component_example EXCLUDE_FROM_ALL)
 endif()
 
 message(STATUS "K230_SDK_ROOT        = ${K230_SDK_ROOT}")

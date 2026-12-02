@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 将交叉编译产物经 GIO/MTP 写入板端 /sdcard/app，保留日志、录像和旧文件备份。
-# 用法：bash .script/deploy-mtp.sh <存储根 URI 或 app URI> [--only launcher|dart_app|pwm_swing|imu_raw_probe|list]
+# 用法：bash .script/deploy-mtp.sh <存储根 URI 或 app URI> [--only launcher|dart_app|board_png_rate|board_memory|list]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -19,7 +19,7 @@ while [[ $# -gt 0 ]]; do
     esac
     shift
 done
-case "${ONLY}" in ''|launcher|dart_app|pwm_swing|imu_raw_probe|list) ;; *) echo '无效的 --only 目标' >&2; exit 2 ;; esac
+case "${ONLY}" in ''|launcher|dart_app|board_png_rate|board_memory|board_storage|board_camera_bringup|board_jpeg_rate|board_jpeg_record|board_camera_i2c|board_venc_2d|board_record_2d|board_2d_parallel|board_dump_rate|board_pool_probe|list) ;; *) echo '无效的 --only 目标' >&2; exit 2 ;; esac
 case "${DEST}" in gphoto2://*|mtp://*) ;; *) echo '需要 gphoto2:// 或 mtp:// 存储 URI' >&2; exit 2 ;; esac
 DEST="${DEST%/}"
 # 与统一入口共用分区和应用目录解析；直接调用也会预检。
@@ -34,12 +34,12 @@ command -v sha256sum >/dev/null || die '找不到 sha256sum'
 
 NAMES=()
 SOURCES=()
-for name in launcher dart_app imu_raw_probe list pwm_swing; do
-    [[ "${name}" != pwm_swing || "${ONLY}" == pwm_swing ]] || continue
+for name in launcher dart_app board_png_rate board_memory board_storage board_camera_bringup board_jpeg_rate board_jpeg_record board_camera_i2c board_venc_2d board_record_2d board_2d_parallel board_dump_rate board_pool_probe list; do
     [[ -z "${ONLY}" || "${ONLY}" == "${name}" ]] || continue
     if [[ "${name}" == list ]]; then
         NAMES+=(startup_final.list)
-        SOURCES+=("${REPO_ROOT}/runtime/launcher/startup.list")
+        # 清单母版随 launcher 一起挪到了 src/launcher/（runtime/ 已在重构中移除）。
+        SOURCES+=("${REPO_ROOT}/src/launcher/startup.list")
     else
         NAMES+=("${name}")
         SOURCES+=("$(rtos_artifact_path "${name}")")
@@ -121,12 +121,8 @@ if [[ -z "${ONLY}" ]]; then
     ensure_dir "${RTOS_DATA_DIR}/records"
 fi
 printf '\n部署完成；日志和录像已保留。旧文件备份：%s\n' "${BACKUP_DIR}"
-if [[ "${ONLY}" == pwm_swing ]]; then
-    printf '板端手动运行：%s/pwm_swing（约 43 秒，会驱动四路舵机）\n' "${BOARD_DIR}"
-    exit 0
-fi
-if [[ "${ONLY}" == imu_raw_probe ]]; then
-    printf '首次启用还需 deploy-rtos list；重启后自动读取。手动运行：%s/imu_raw_probe\n' "${BOARD_DIR}"
+if [[ "${ONLY}" == board_png_rate || "${ONLY}" == board_memory || "${ONLY}" == board_storage || "${ONLY}" == board_camera_bringup || "${ONLY}" == board_jpeg_rate || "${ONLY}" == board_jpeg_record || "${ONLY}" == board_camera_i2c || "${ONLY}" == board_venc_2d || "${ONLY}" == board_record_2d || "${ONLY}" == board_2d_parallel || "${ONLY}" == board_dump_rate || "${ONLY}" == board_pool_probe ]]; then
+    printf '板端手动运行（msh）：%s/%s\n' "${BOARD_DIR}" "${ONLY}"
     exit 0
 fi
 printf '板端验证：%s/launcher -t\n' "${BOARD_DIR}"

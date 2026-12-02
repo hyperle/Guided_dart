@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# ============================================================================
+# console-rtos —— 通过 uart0 在板端 msh 执行一条命令并回显输出
+#
+# 为什么需要它：launcher 拉起的实例没法从主机侧停止，板端状态、探针结果和
+# 手动运行都要经过 uart0。把"发一条命令、收 N 秒输出"固化下来，测量过程才可复现。
+#
+# 用法:
+#   console-rtos <命令...>            发送一条命令（原样拼成一行），打印输出
+#   console-rtos -t 20 <命令...>      持续读取 20 秒（默认 6 秒）
+#   console-rtos                     只按一次回车，打印当前提示符附近的内容
+#
+# 环境变量:
+#   RTOS_SERIAL      串口设备（默认 /dev/ttyUSB0）
+#   RTOS_BAUD        波特率（默认 115200）
+#   RTOS_CONSOLE_WAIT 命令后读取秒数（默认 6；-t 覆盖）
+# ============================================================================
+set -euo pipefail
+
+usage() {
+    sed -n '3,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+}
+
+WAIT="${RTOS_CONSOLE_WAIT:-6}"
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+    usage
+    exit 0
+fi
+if [[ "${1:-}" == "-t" ]]; then
+    [[ $# -ge 2 ]] || { usage >&2; exit 2; }
+    WAIT="$2"
+    shift 2
+fi
+[[ "${WAIT}" =~ ^[0-9]+$ ]] || { echo "等待秒数必须是整数: ${WAIT}" >&2; exit 2; }
+
+SERIAL="${RTOS_SERIAL:-/dev/ttyUSB0}"
+BAUD="${RTOS_BAUD:-115200}"
+[[ -c "${SERIAL}" ]] || { echo "串口不存在: ${SERIAL}（用 RTOS_SERIAL 覆盖）" >&2; exit 1; }
+command -v python3 >/dev/null || { echo "需要 python3" >&2; exit 1; }
+python3 -c 'import serial' 2>/dev/null || { echo "需要 python3-serial（pip install pyserial）" >&2; exit 1; }
+
+COMMAND="$*"
+exec python3 - "${SERIAL}" "${BAUD}" "${WAIT}" "${COMMAND}" <<'PY'
+import sys, time, serial
+
+port, baud, wait, command = sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), sys.argv[4]
+
+def drain(link, seconds):
+    end = time.time() + seconds
+    chunks = []
+    while time.time() < end:
+        data = link.read(4096)
+        if data:
+            chunks.append(data)
+    return b"".join(chunks)
+
+with serial.Serial(port, baud, timeout=0.05) as link:
+    time.sleep(0.2)
+    link.reset_input_buffer()
+    # 按一次回车拿到提示符，避免命令拼进上一条输出
+    link.write(b"\r\n")
+    drain(link, 0.4)
+    link.reset_input_buffer()
+    if command:
+        link.write(command.encode() + b"\r\n")
+    out = drain(link, wait)
+sys.stdout.write(out.decode("utf-8", "replace"))
+sys.stdout.flush()
+PY

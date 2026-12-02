@@ -1,19 +1,26 @@
 # .script/ —— 仓库短命令
 
-日常命令在仓库里任何位置都能跑（脚本自己会定位仓库根）。C++ 构建要求
-CMake >= 3.28、Ninja >= 1.11，以及 GCC >= 14 或 Clang >= 19 + clang-tools；
-交叉构建可由 Clang 复用现有 GCC musl 工具链。安装与首次更新缓存见 [工具链说明](../README.md#3-工具链与-sdk一次性)。
+日常命令在仓库里任何位置都能跑（脚本自己会定位仓库根）。构建使用 CMake >= 3.28
+和 C11 / C++23 编译器，预设生成器为 Ninja；交叉编译使用 SDK 配套 RISC-V musl 工具链。
+不需要命名模块扫描工具。环境配置见 [工具链说明](../README.md#3-工具链与-sdk一次性)。
 
 | 命令 | 作用 | 参数 |
 |---|---|---|
 | `build-rtos` | 交叉编译板端可执行文件 | `-r`（清 build-cross 重编）/ `--host`（host 编译检查）/ `launcher` / `dart_app` / `pwm_swing` / `imu_raw_probe` |
 | `deploy-rtos` | 把产物上板到 `/sdcard/app/` | `launcher` / `dart_app` / `pwm_swing` / `imu_raw_probe` / `list`（只推清单）；可加 `--keep-logs` |
 | `clean-rtos-data` | 设置暂停后清除两个分区上的空闲日志与录像，跳过写入中的项 | `--dry-run` / `--keep-paused` / `logs` / `records` |
+| `stream-rtos` | 运行时关闭/恢复回传编码和 Wi-Fi 发送，不等待板端应答 | `off` 暂停 / `on` 解除暂停；仅编译期启用回传（`config::kEnableWifi`）的应用会恢复 |
 | `write-rtos` | 暂停或恢复录像与日志写入，不等待板端应答 | `off` 暂停 / `on` 解除暂停 |
 | `clean-rtos` | 清除板端内容（**保留目录本身**；固件自带的 `examples/` 默认不动） | `launcher` / `dart_app` / `list` / `logs` / `records` / `examples` |
 
+`stream-rtos off` 仅创建 `/sdcard/app/control/stream.pause`，由回传管理线程异步关闭
+编码与发送并回收自身像素缓冲。日志 `module=wifi state=paused active=0 buffers=0`
+表示完成回收；`state=stopping active=0` 表示已停止接收新帧，仍在等待旧调用结束。
+`stream-rtos on` 清除此标记，重新加载回传配置并恢复；它不改变 `write.pause`，
+也不控制本地录像、日志或其他任务。共享网卡关联保留，避免断开其他使用者。
+
 清理不等待板端停写应答；成功后释放本次暂停，有跳过项或失败时保持暂停。
-处理完成后可运行 `write-rtos on` 恢复。详见 [写入控制](../runtime/WRITE_CONTROL.md)。
+处理完成后可运行 `write-rtos on` 恢复。详见 [写入控制](../docs/WRITE_CONTROL.md)。
 
 要让上面这些名字能**直接敲**（不带 `./`、不带路径），先跑一次 `install-rtos`：
 
@@ -40,16 +47,26 @@ deploy-rtos pwm_swing
 接线、333 Hz / 1420～1620 µs 参数和波形验收见
 [`pwm_swing` 说明](../tools/pwm_swing/README.md)。
 
-当前启动清单为 IMU 示波器直读测试，SPI1 / CS IO14，先唤醒 IMU、等待 50 ms 再读数：
+开机清单只有一行 `/sdcard/app/dart_app`，不携带任何参数：组件集合、接线和参数都在
+编译期确定（见 [`src/app/main.cpp`](../src/app/main.cpp) 与各 `Config` 类型），
+自启路径不向应用传 argv。清单语法与单实例锁见 [`src/launcher/README.md`](../src/launcher/README.md)。
 
 ```bash
-build-rtos imu_raw_probe
-deploy-rtos imu_raw_probe
+build-rtos dart_app
+build-rtos launcher
+deploy-rtos dart_app
+deploy-rtos launcher
 deploy-rtos list
-# 重启已部署 launcher 的板子后开始循环读数。
+# 重启后由 launcher 读取 startup_final.list 并拉起其中的唯一 payload。
 ```
 
-读取命令、波形和恢复视觉版本见 [IMU 测试说明](../runtime/imu/README.md)。
+坐标写入 `/data/app/records/detection.csv`，实际下发脉宽在
+`/data/app/logs/dart_app.log` 的 `module=servo` 状态行。
+IMU 直读程序仅保留为手动测试，说明见 [`tools/probes/README.md`](../tools/probes/README.md)。
+
+固件的开机命令必须实际指向 launcher（`CONFIG_RTT_AUTO_EXEC_CMD` 板端绝对路径）。
+只部署 `app/launcher` 不会改变固件里已经编译进去的启动路径；以断电重上电后的
+`launcher.log`、`dart_app.log` 为准。
 
 需要指定其它板子时，可通过环境变量或 `.script/board.env` 配置：
 
@@ -81,10 +98,22 @@ MTP 部署会核对 `revision.txt`；缺少该文件时，必须存在已部署�
 gvfs 的本地路径（含冒号，记得加引号）。
 
 MTP 部署由 `deploy-rtos` 转交 `deploy-mtp.sh`，用 `gio copy` 直接操作
-存储 URI。先备份旧文件，再上传临时文件并完整回读校验 SHA-256，改名替换后再次校验。
+存储 URI。先完整回读备份旧文件，再删除目标名并重新上传，完整回读校验 SHA-256；
+替换或校验失败时用备份恢复。当前 GIO 后端不可靠地支持覆盖和改名，脚本使用此序列。
 主机上的 `/tmp/dart-mtp-backup.*` 备份会保留；板上日志和录像也会保留。
 此前通过 GVfs FUSE 路径运行 `cp` 出现过 0 字节文件，但原生 GIO 上传和改名已在当前
 连接上验证成功，不能将 FUSE 写入失败直接判定为所有 MTP 写入都不可用。
+
+回读录像前先用 `write-rtos off` 关闭写入。若在录制期间已经查询或读取过文件，
+GVfs/gphoto2 可能继续缓存旧大小，`gio cat` 也可能只返回旧长度；应重新挂载主机端会话后再读取：
+
+```bash
+gio mount -u gphoto2://Kendryte_CanMV_001000000/
+gio mount gphoto2://Kendryte_CanMV_001000000/
+```
+
+这不会重启板子或解除写入暂停。下载后仍需将文件大小、完整帧边界与 `frames.csv`
+的 `file_offset` / `file_bytes` 核对；仅凭 `gio cat` 成功退出不能证明录像完整。
 
 ## 怎么直接敲 `build-rtos -r`（一次性，不用 `./`）
 
@@ -151,7 +180,7 @@ USB 默认自动使用同一台板子的第二个 store。`BOARD_DIR` / `BOARD_D
 | `clean-rtos` / `clean-rtos-data` | SSH、本地文件系统或 GIO/MTP 递归删除（见 `_rtos-common.sh`） |
 | `install-rtos` | 往 `~/.bashrc` / `~/.zshrc` 写一段 PATH 追加 |
 | `check-camera-pool.sh` | 用 SDK 头文件和 fake SDK 调用运行相机资源池/生命周期回归检查 |
-| `player` | 独立构建并启动 `tools/video_player` 主机录像播放器 |
+| `tuner` | 独立构建并启动 `tools/video_tuner` 主机录像查看器 |
 
 构建和部署使用 `DART_BUILD_DIR` 指定产物目录（默认 `build-cross`，host 默认 `build`）；
 部署同时兼容旧变量 `BUILD_DIR`，优先级低于 `DART_BUILD_DIR`。相对路径以仓库根目录为基准。
@@ -205,14 +234,14 @@ clean-rtos-data records     # 只清录像（clean-rtos records 同义）
 ## 主机录像播放器
 
 ```bash
-bash .script/player records/rec_0001
-bash .script/player --check records/rec_0001
+bash .script/tuner records/rec_0001
+bash .script/tuner --check records/rec_0001
 ```
 
-`player` 自动增量构建 Qt 主机工具，参数透传给播放器；录像相对路径以调用时的
-工作目录为准。`DART_PLAYER_BUILD_DIR` 可覆盖默认构建目录 `build/video_player`。
-已通过 `install-rtos` 将 `.script/` 加入 PATH 时，也可直接执行 `player`。
-图片和文字关联规则及完整参数见 [播放器说明](../tools/video_player/README.md)。
+`tuner` 自动增量构建 Qt 主机工具，参数透传给查看器；录像相对路径以调用时的
+工作目录为准。`DART_TUNER_BUILD_DIR` 可覆盖默认构建目录 `build/video_tuner`。
+已通过 `install-rtos` 将 `.script/` 加入 PATH 时，也可直接执行 `tuner`。
+图片和文字关联规则及完整参数见 [查看器说明](../tools/video_tuner/README.md)。
 
 ## 注意
 

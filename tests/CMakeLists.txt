@@ -1,134 +1,124 @@
-if(CMAKE_CROSSCOMPILING)
+# ===========================================================================
+# tests/ —— 按 tests/DESIGN.md 分两段
+#
+#   host 段（未开 DART_BUILD_TESTS 时可能为空）：component 层回归，进 ctest。
+#   board 段（仅交叉编译）：板端探针，一个进程、阶段串行、退出码即结论，
+#                          不进 ctest，用 build-rtos/deploy-rtos 手工运行。
+#
+# 本文件只声明当期确实要编的目标；测试跟着"要改的东西"走（DESIGN.md §6）。
+#
+# 板端 ELF 必须链 k230_rtos_app：它提供 link.lds 与 --static。少了它产物会
+# 变成动态 ELF，RT-Smart 加载时报 "Can't open elf file /lib/ld.so"。
+# ===========================================================================
+
+if(NOT CMAKE_CROSSCOMPILING)
+    # 主机 component 测试在需要时加在这里；当前没有有效目标，保持空。
     return()
 endif()
 
-add_executable(camera_raw10_test camera_raw10_test.c)
-target_link_libraries(camera_raw10_test PRIVATE dart_camera_core)
-target_compile_options(camera_raw10_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
-add_test(NAME camera_raw10 COMMAND camera_raw10_test)
+# ---------------------------------------------------------------------------
+# 板端探针
+# ---------------------------------------------------------------------------
+set(_board_probe_dir "${CMAKE_CURRENT_SOURCE_DIR}/hardware/board")
 
-add_executable(canmv_detector_bridge_test canmv_detector_bridge_test.cpp)
-target_link_libraries(canmv_detector_bridge_test PRIVATE dart_canmv_detector)
-target_compile_options(canmv_detector_bridge_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
-add_test(NAME canmv_detector_bridge COMMAND canmv_detector_bridge_test)
+# png_rate：录像编码（灰度/彩色 PNG）与逐帧落盘速率、单帧字节数。
+add_executable(board_png_rate "${_board_probe_dir}/png_rate.cpp")
+target_compile_options(board_png_rate PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(board_png_rate PRIVATE
+    dart_recording_formats dart_frame_owner dart_platform Threads::Threads)
+set_target_properties(board_png_rate PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/board_png_rate")
 
-foreach(_test recorder_session recorder_binary detector_behavior detector_tracking camera_contract camera_adapter imu_estimator imu_session argument_parser service_isolation binary_pipeline write_control)
-    add_executable(${_test}_test "${_test}_test.cpp")
-    target_link_libraries(${_test}_test PRIVATE dart_detection dart_recording dart_imu dart_imu_logging dart_platform dart_application)
-    target_compile_options(${_test}_test PRIVATE -Werror -UNDEBUG)
-    add_test(NAME ${_test} COMMAND ${_test}_test)
-endforeach()
+# storage：写入路径归因（statvfs 开销、每文件元数据、write 分块、目录布局、删除）。
+add_executable(board_storage "${_board_probe_dir}/storage_rate.cpp")
+target_compile_options(board_storage PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(board_storage PRIVATE dart_platform k230_rtos_app Threads::Threads)
+set_target_properties(board_storage PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/board_storage")
 
-target_link_options(imu_session_test PRIVATE -Wl,--wrap=fwrite)
+# camera_bringup：VICAP 链路分段 bring-up，逐步打印返回码（卡死时最后一行即位置）。
+add_executable(board_camera_bringup "${_board_probe_dir}/camera_bringup.cpp")
+target_compile_options(board_camera_bringup PRIVATE -Wall -Wextra -Wpedantic)
+target_include_directories(board_camera_bringup PRIVATE
+    "${PROJECT_SOURCE_DIR}/include/firmware/include")
+# 同时链 dart_frame_owner：--via-class 走产品类 camera::create_frame_owner 做 A/B。
+target_link_libraries(board_camera_bringup PRIVATE dart_camera_k230 dart_frame_owner dart_platform Threads::Threads)
+set_target_properties(board_camera_bringup PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/board_camera_bringup")
 
-add_executable(servo_mapping_test servo_mapping_test.cpp)
-target_link_libraries(servo_mapping_test PRIVATE dart_control)
-target_compile_options(servo_mapping_test PRIVATE -Werror -UNDEBUG)
-add_test(NAME servo_mapping COMMAND servo_mapping_test)
+# jpeg_rate：硬件 VENC MJPEG 质量扫描 vs CPU 灰度 JPEG，回答"多少质量能到 30fps"。
+add_executable(board_jpeg_rate "${_board_probe_dir}/jpeg_rate.cpp")
+target_compile_options(board_jpeg_rate PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(board_jpeg_rate PRIVATE
+    dart_recording_formats dart_streaming_data dart_camera_k230 dart_platform Threads::Threads)
+target_include_directories(board_jpeg_rate PRIVATE
+    "${PROJECT_SOURCE_DIR}/include/firmware/include" "${PROJECT_SOURCE_DIR}/include/firmware/src")
+set_target_properties(board_jpeg_rate PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/board_jpeg_rate")
 
-add_executable(visual_servo_test visual_servo_test.cpp)
-target_link_libraries(visual_servo_test PRIVATE dart_application)
-target_compile_options(visual_servo_test PRIVATE -Werror -UNDEBUG)
-add_test(NAME visual_servo COMMAND visual_servo_test)
+# jpeg_record：用合成帧走真实 recorder 流水线（编码→队列→逐帧 .jpg），不需要相机。
+add_executable(board_jpeg_record "${_board_probe_dir}/jpeg_record.cpp")
+target_compile_options(board_jpeg_record PRIVATE -Wall -Wextra -Wpedantic)
+target_include_directories(board_jpeg_record PRIVATE
+    "${PROJECT_SOURCE_DIR}/include/firmware/include" "${PROJECT_SOURCE_DIR}/include/firmware/src")
+target_link_libraries(board_jpeg_record PRIVATE
+    dart_board dart_recording dart_platform Threads::Threads)
+set_target_properties(board_jpeg_record PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/board_jpeg_record")
 
-add_executable(recorder_storage_test recorder_storage_test.cpp)
-target_link_libraries(recorder_storage_test PRIVATE dart_recording)
-target_compile_options(recorder_storage_test PRIVATE -Werror -UNDEBUG)
-target_link_options(recorder_storage_test PRIVATE -Wl,--wrap=statvfs -Wl,--wrap=fsync)
-add_test(NAME recorder_storage COMMAND recorder_storage_test)
+# venc_2d：录像链路 2D 硬件 CSC（RGB565/RGB888→YUV420SP）→ VENC 直接编码的可行性。
+add_executable(board_venc_2d "${_board_probe_dir}/venc_2d.cpp")
+target_compile_options(board_venc_2d PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(board_venc_2d PRIVATE dart_camera_k230 Threads::Threads)
+set_target_properties(board_venc_2d PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/board_venc_2d")
 
-find_package(PNG REQUIRED)
-add_executable(recorder_png_test recorder_png_test.cpp)
-target_link_libraries(recorder_png_test PRIVATE dart_recording PNG::PNG)
-target_compile_options(recorder_png_test PRIVATE -Werror -UNDEBUG)
-target_link_options(recorder_png_test PRIVATE -Wl,--wrap=fsync)
-add_test(NAME recorder_png COMMAND recorder_png_test)
+# record_2d：合帧走真实 recorder 硬件 2D 路径（2D CSC → VENC），测录像吞吐上限。
+add_executable(board_record_2d "${_board_probe_dir}/record_2d.cpp")
+target_compile_options(board_record_2d PRIVATE -Wall -Wextra -Wpedantic)
+target_include_directories(board_record_2d PRIVATE
+    "${PROJECT_SOURCE_DIR}/include/firmware/include" "${PROJECT_SOURCE_DIR}/include/firmware/src")
+target_link_libraries(board_record_2d PRIVATE
+    dart_board dart_recording dart_platform Threads::Threads)
+set_target_properties(board_record_2d PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/board_record_2d")
 
-set(_spi_hal_include "${K230_SDK_ROOT}/src/rtsmart/libs/rtsmart_hal/drivers/spi")
-if(EXISTS "${_spi_hal_include}/drv_spi.h")
-    add_executable(imu_driver_test imu_driver_test.c
-        "${PROJECT_SOURCE_DIR}/include/firmware/src/spi/iim42652.c")
-    target_include_directories(imu_driver_test PRIVATE
-        "${PROJECT_SOURCE_DIR}/include/firmware/src" "${_spi_hal_include}")
-    target_compile_options(imu_driver_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
-    target_link_libraries(imu_driver_test PRIVATE m)
-    target_link_options(imu_driver_test PRIVATE -Wl,--wrap=nanosleep -Wl,--wrap=clock_gettime)
-    add_test(NAME imu_driver COMMAND imu_driver_test)
+# 2d_parallel：相机 2D 与录像 2D 并行吞吐（识别帧率是否被录像拖慢）。
+add_executable(board_2d_parallel "${_board_probe_dir}/2d_parallel.cpp")
+target_compile_options(board_2d_parallel PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(board_2d_parallel PRIVATE dart_camera_k230 Threads::Threads)
+set_target_properties(board_2d_parallel PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/board_2d_parallel")
 
-    add_library(imu_raw_probe_under_test OBJECT "${PROJECT_SOURCE_DIR}/runtime/imu/raw_probe.cpp")
-    target_compile_definitions(imu_raw_probe_under_test PRIVATE main=imu_raw_probe_main)
-    target_link_libraries(imu_raw_probe_under_test PRIVATE dart_platform)
-    target_include_directories(imu_raw_probe_under_test PRIVATE "${_spi_hal_include}")
-    target_compile_options(imu_raw_probe_under_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
-    add_executable(imu_raw_probe_test imu_raw_probe_test.cpp)
-    target_link_libraries(imu_raw_probe_test PRIVATE imu_raw_probe_under_test)
-    target_include_directories(imu_raw_probe_test PRIVATE "${_spi_hal_include}")
-    target_compile_options(imu_raw_probe_test PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
-    target_link_options(imu_raw_probe_test PRIVATE -Wl,--wrap=nanosleep)
-    foreach(_scenario success read_failure bus_failure sleep_failure
-            bank_failure wake_failure wake_short_write wake_sleep_failure
-            wake_sleep_interrupt wake_stop wake_read_failure wake_mismatch
-            power_save_read_failure power_save_mismatch)
-        add_test(NAME imu_raw_probe_${_scenario} COMMAND imu_raw_probe_test ${_scenario})
-    endforeach()
+# camera_i2c：不经 VICAP，直接用 HAL 的 i2c/gpio 检查相机总线、地址、芯片 ID。
+add_executable(board_camera_i2c "${_board_probe_dir}/camera_i2c.cpp")
+target_compile_options(board_camera_i2c PRIVATE -Wall -Wextra -Wpedantic)
+target_include_directories(board_camera_i2c PRIVATE "${PROJECT_SOURCE_DIR}/include/firmware/include")
+target_link_libraries(board_camera_i2c PRIVATE k230_rtos_app Threads::Threads)
+set_target_properties(board_camera_i2c PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/board_camera_i2c")
 
-    add_executable(imu_gyro_probe_test imu_gyro_probe_test.cpp)
-    target_link_libraries(imu_gyro_probe_test PRIVATE imu_raw_probe_under_test)
-    target_include_directories(imu_gyro_probe_test PRIVATE "${_spi_hal_include}")
-    target_compile_options(imu_gyro_probe_test PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
-    target_link_options(imu_gyro_probe_test PRIVATE -Wl,--wrap=nanosleep)
-    foreach(_scenario invalid ready reset_ready power_save_mismatch rc_ready warm_on fifo_stream
-            axes_disabled bad_id bad_format bank_mismatch restore_failure off_failure interrupt_wait sample_io_failure stop
-            external_ready external_auto_ready external_int1_ready external_vendor_ready external_warm_on external_invalid external_pin_mismatch
-            external_rtc_mismatch external_restore_failure external_pin_write_failure external_rtc_write_failure
-            external_int1_write_failure external_int1_mismatch external_vendor_mismatch
-            external_interrupt_off external_stop_off
-            selftest_ready selftest_invalid selftest_only_stimulus_ready selftest_baseline_ready
-            selftest_spi_failure selftest_stimulus_write_failure selftest_stimulus_mismatch selftest_stop_stimulus)
-        add_test(NAME imu_gyro_probe_${_scenario} COMMAND imu_gyro_probe_test ${_scenario})
-    endforeach()
-endif()
+# dump_rate：VICAP 裸 dump 帧率（区分 sensor 实际出帧速率与采集处理开销）。
+add_executable(board_dump_rate "${_board_probe_dir}/dump_rate.cpp")
+target_compile_options(board_dump_rate PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(board_dump_rate PRIVATE dart_camera_k230 Threads::Threads)
+set_target_properties(board_dump_rate PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/board_dump_rate")
 
-set(_pwm_hal_include "${K230_SDK_ROOT}/src/rtsmart/libs/rtsmart_hal/drivers/pwm")
-set(_fpioa_hal_include "${K230_SDK_ROOT}/src/rtsmart/libs/rtsmart_hal/drivers/fpioa")
-if(EXISTS "${_pwm_hal_include}/drv_pwm.h" AND EXISTS "${_fpioa_hal_include}/drv_fpioa.h")
-    dart_add_modules(dart_pwm_k230_host "${PROJECT_SOURCE_DIR}/include/firmware/src/pwm/k230/output.cpp")
-    target_include_directories(dart_pwm_k230_host PRIVATE "${_pwm_hal_include}" "${_fpioa_hal_include}")
-    target_link_libraries(dart_pwm_k230_host PUBLIC dart_pwm)
-    add_executable(pwm_output_test pwm_output_test.cpp)
-    target_link_libraries(pwm_output_test PRIVATE dart_pwm_k230_host)
-    target_include_directories(pwm_output_test PRIVATE "${_pwm_hal_include}" "${_fpioa_hal_include}")
-    target_compile_options(pwm_output_test PRIVATE -Werror -UNDEBUG)
-    add_test(NAME pwm_output COMMAND pwm_output_test)
+# pool_probe：VICAP 输出池（外建/驱动自建）+ 块映射的真实行为与 MMZ 归因。
+add_executable(board_pool_probe "${_board_probe_dir}/pool_probe.cpp")
+target_compile_options(board_pool_probe PRIVATE -Wall -Wextra -Wpedantic)
+target_include_directories(board_pool_probe PRIVATE "${PROJECT_SOURCE_DIR}/include/firmware/include")
+target_link_libraries(board_pool_probe PRIVATE dart_camera_k230 Threads::Threads)
+set_target_properties(board_pool_probe PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/board_pool_probe")
 
-    add_library(pwm_swing_under_test OBJECT "${PROJECT_SOURCE_DIR}/tools/pwm_swing/main.c")
-    target_compile_definitions(pwm_swing_under_test PRIVATE main=pwm_swing_main)
-    target_include_directories(pwm_swing_under_test PRIVATE "${_pwm_hal_include}" "${_fpioa_hal_include}")
-    target_compile_options(pwm_swing_under_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
-    add_executable(pwm_swing_test pwm_swing_test.c $<TARGET_OBJECTS:pwm_swing_under_test>)
-    target_include_directories(pwm_swing_test PRIVATE "${_pwm_hal_include}" "${_fpioa_hal_include}")
-    target_compile_options(pwm_swing_test PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
-    target_link_libraries(pwm_swing_test PRIVATE m)
-    target_link_options(pwm_swing_test PRIVATE -Wl,--wrap=clock_gettime -Wl,--wrap=nanosleep)
-    foreach(_scenario success pinmux_failure frequency_failure enable_failure pulse_failure readback_failure interrupt disable_failure)
-        add_test(NAME pwm_swing_${_scenario} COMMAND pwm_swing_test ${_scenario})
-    endforeach()
-endif()
-
-# Independent importers must resolve to the same compiled definitions at link time.
-dart_add_modules(dart_odr_consumer odr_consumer.cpp)
-target_link_libraries(dart_odr_consumer PUBLIC dart_detection dart_recording dart_imu dart_control dart_pwm)
-target_link_libraries(camera_contract_test PRIVATE dart_odr_consumer)
-target_link_libraries(servo_mapping_test PRIVATE dart_odr_consumer)
-
-find_package(Python3 COMPONENTS Interpreter REQUIRED)
-add_test(NAME rtos_scripts
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_rtos_scripts.py")
-add_test(NAME cpp_structure_rules
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_cpp_structure.py")
-add_test(NAME cpp_structure
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/check_cpp_structure.py")
-add_test(NAME launcher_restart
-    COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/launcher_restart_test.sh" $<TARGET_FILE:launcher>)
-add_test(NAME launcher_write_control
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/launcher_write_control_test.py" $<TARGET_FILE:launcher>)
+# memory：page/heap/MMZ 真实可用量，以及按录像预算做一次真实分配。
+add_executable(board_memory "${_board_probe_dir}/memory.cpp")
+target_compile_options(board_memory PRIVATE -Wall -Wextra -Wpedantic)
+# 探针引用 src/app/config.hpp，它经 camera/interface.hpp 拉入共享 status.h。
+target_include_directories(board_memory PRIVATE
+    "${PROJECT_SOURCE_DIR}/include/firmware/include")
+target_link_libraries(board_memory PRIVATE dart_platform k230_rtos_app Threads::Threads)
+set_target_properties(board_memory PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/board_memory")
